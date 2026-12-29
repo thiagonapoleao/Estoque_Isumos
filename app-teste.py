@@ -28,14 +28,14 @@ def carregar_imagem_base64(caminho_imagem: str) -> str:
             return base64.b64encode(f.read()).decode("utf-8")
     return ""
 
-# --- DESIGN SYSTEM CORPORATIVO: FONTE PADRÃO EM TODA A PÁGINA ---
+# --- DESIGN SYSTEM CORPORATIVO: COMPACTAÇÃO PRECISA E EQUILIBRADA ---
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
 
     html, body, [class*="css"], [class*="st-"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-        font-size: 1rem !important;
+        font-size: 12.5px !important;
         color: #1e293b;
     }
 
@@ -94,23 +94,29 @@ st.markdown("""
     }
     .brand-title {
         font-family: 'Plus Jakarta Sans', sans-serif !important;
+        font-size: 12px !important;
         font-weight: 800 !important;
         color: #0f172a !important;
         letter-spacing: -0.2px;
         white-space: nowrap;
     }
     .brand-subtitle {
+        font-size: 8px !important;
         font-weight: 700 !important;
         color: #64748b !important;
         letter-spacing: 0.5px;
         text-transform: uppercase;
     }
 
-    /* BOTÕES DA TOPBAR */
+    /* BOTÕES DA TOPBAR: Altura Reduzida e Tipografia Ajustada */
     .nav-btn-active button,
     .nav-btn-inactive button,
     .nav-btn-sync button {
+        height: 26px !important;
+        min-height: 26px !important;
+        max-height: 26px !important;
         padding: 0 4px !important;
+        font-size: 10px !important;
         font-weight: 600 !important;
         border-radius: 5px !important;
         letter-spacing: -0.2px !important;
@@ -119,6 +125,12 @@ st.markdown("""
         align-items: center !important;
         justify-content: center !important;
         transition: all 0.15s ease !important;
+    }
+    .nav-btn-active button *,
+    .nav-btn-inactive button *,
+    .nav-btn-sync button * {
+        font-size: 10px !important;
+        line-height: 1 !important;
     }
 
     /* BOTÃO ATIVO: Destaque Azul Primário com Foco Nítido */
@@ -172,6 +184,7 @@ st.markdown("""
     .nav-btn-sync button p,
     .nav-btn-sync button span {
         color: #1d4ed8 !important;
+        font-size: 11px !important;
         font-weight: 700 !important;
     }
     .nav-btn-sync button:hover {
@@ -186,6 +199,7 @@ st.markdown("""
         border-radius: 6px !important;
         font-weight: 600 !important;
         padding: 6px 16px !important;
+        font-size: 11.5px !important;
         letter-spacing: 0.1px !important;
         box-shadow: 0 3px 8px rgba(29, 78, 216, 0.22) !important;
         transition: all 0.15s ease !important;
@@ -207,6 +221,7 @@ st.markdown("""
         border-radius: 6px !important;
         color: #ffffff !important;
         font-weight: 700 !important;
+        font-size: 11.5px !important;
         box-shadow: 0 3px 8px rgba(220, 38, 38, 0.25) !important;
         transition: all 0.15s ease !important;
     }
@@ -222,6 +237,7 @@ st.markdown("""
     /* Tipografia de Cabeçalho da Página */
     .main-title {
         font-family: 'Plus Jakarta Sans', sans-serif !important;
+        font-size: 16.5px !important;
         font-weight: 700 !important;
         color: #0f172a !important;
         margin-bottom: 2px !important;
@@ -230,11 +246,12 @@ st.markdown("""
         letter-spacing: -0.2px !important;
     }
     .sub-title {
+        font-size: 11px !important;
         color: #64748b !important;
         margin-bottom: 12px !important;
     }
 
-    /* Grid de Métricas / KPIs */
+    /* Grid de Métricas / KPIs Compactas */
     .metric-container {
         display: flex;
         gap: 10px;
@@ -251,6 +268,7 @@ st.markdown("""
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
     }
     .metric-card span {
+        font-size: 9.5px !important;
         color: #64748b;
         font-weight: 700;
         text-transform: uppercase;
@@ -259,6 +277,7 @@ st.markdown("""
     }
     .metric-card strong {
         font-family: 'Plus Jakarta Sans', sans-serif !important;
+        font-size: 14.5px !important;
         color: #0f172a;
         margin-top: 2px;
         font-weight: 700;
@@ -271,6 +290,7 @@ st.markdown("""
         border: 1px solid #e2e8f0;
         padding: 4px 8px;
         border-radius: 5px;
+        font-size: 10.5px !important;
         color: #334155;
         display: inline-flex;
         align-items: center;
@@ -284,6 +304,7 @@ st.markdown("""
         padding: 1px 4px;
         border-radius: 3px;
         font-weight: 700;
+        font-size: 9.5px !important;
         color: #0f172a;
     }
 
@@ -295,6 +316,7 @@ st.markdown("""
         padding: 9px 12px;
         margin-top: 8px;
         margin-bottom: 10px;
+        font-size: 11px !important;
     }
 
     /* Box de Alerta Vermelho / Exclusão */
@@ -305,19 +327,24 @@ st.markdown("""
         padding: 10px 14px;
         margin-top: 8px;
         margin-bottom: 12px;
+        font-size: 11px !important;
     }
 
-    /* Formulários e Inputs com fonte padrão */
+    /* Formulários e Inputs Compactos */
     div[data-baseweb="select"] > div,
-    div[data-baseweb="select"] span,
     div[data-baseweb="input"] > div,
     input, textarea, select {
-        font-size: 1rem !important;
+        font-size: 11.5px !important;
         border-radius: 5px !important;
     }
     label p {
+        font-size: 11px !important;
         font-weight: 600 !important;
         color: #0f172a !important;
+    }
+
+    [data-testid="stDataFrame"] div, [data-testid="stDataEditor"] div {
+        font-size: 11px !important;
     }
 
     /* Formatação de Impressão */
@@ -1536,7 +1563,7 @@ elif menu == "Digitar Conferência Cega":
 
             st.markdown(f"""
             <div class="danger-box">
-                <strong style="color: #991b1b;">⚠️ EXCLUIR TODA A REMESSA {remessa_alvo_del}</strong><br>
+                <strong style="color: #991b1b; font-size: 12px;">⚠️ EXCLUIR TODA A REMESSA {remessa_alvo_del}</strong><br>
                 <span style="color: #7f1d1d;">
                     Esta ação apagará <strong>todos os {total_linhas_del} itens</strong> desta remessa permanentemente da aba <strong>Conferencia</strong>.
                 </span>
@@ -1643,7 +1670,7 @@ elif menu == "Digitar Conferência Cega":
 
                 st.markdown("""
                 <div class="keyboard-hint">
-                    <span style="color: #1d4ed8; font-weight: 800; line-height: 1;">⇊</span>
+                    <span style="font-size: 13px; color: #1d4ed8; font-weight: 800; line-height: 1;">⇊</span>
                     <span><strong>Agilidade de Digitação:</strong> Digite o valor e aperte <kbd>Enter</kbd> para salvar e descer direto para o próximo produto.</span>
                 </div>
                 """, unsafe_allow_html=True)
@@ -1696,7 +1723,7 @@ elif menu == "Digitar Conferência Cega":
                         st.markdown("""
                         <div class="divergence-box">
                             <strong style="color: #92400e;">📝 Justificativa Individual por Item Divergente</strong><br>
-                            <span style="color: #78350f;">
+                            <span style="font-size: 11px; color: #78350f;">
                                 Informe a justificativa específica para cada produto que apresentou divergência. Ela será gravada na linha exata do produto (Coluna J).
                             </span>
                         </div>
@@ -2118,10 +2145,10 @@ elif menu == "Contagem Cíclica":
                 for _, row in df_para_imprimir.iterrows():
                     linhas_cc_html += (
                         "<tr>"
-                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px;'>{row['Data Prevista']}</td>"
-                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-weight: 700;'>{row['produto']}</td>"
-                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px;'>{row['descricao']}</td>"
-                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px;'>{row['grupo']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['Data Prevista']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-weight: 700; font-size: 9.5px;'>{row['produto']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['descricao']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['grupo']}</td>"
                         "<td style='border: 1px solid #94a3b8; padding: 4px 6px; height: 22px;'></td>"
                         "</tr>"
                     )
@@ -2144,6 +2171,7 @@ elif menu == "Contagem Cíclica":
             margin-bottom: 8px;
         }}
         .header-title {{
+            font-size: 13px;
             font-weight: 800;
             color: #1d4ed8;
             text-transform: uppercase;
@@ -2157,6 +2185,7 @@ elif menu == "Contagem Cíclica":
             border: 1px solid #1d4ed8;
             background-color: #eff6ff;
             padding: 5px 6px;
+            font-size: 10px;
             text-align: left;
             color: #1e40af;
         }}
@@ -2164,6 +2193,7 @@ elif menu == "Contagem Cíclica":
             margin-top: 24px;
             display: flex;
             justify-content: space-between;
+            font-size: 9.5px;
             color: #475569;
         }}
         .btn-imprimir {{
@@ -2171,6 +2201,7 @@ elif menu == "Contagem Cíclica":
             color: white;
             border: none;
             padding: 8px 18px;
+            font-size: 11.5px;
             font-weight: 700;
             border-radius: 6px;
             cursor: pointer;
@@ -2191,7 +2222,7 @@ elif menu == "Contagem Cíclica":
     <button class="btn-imprimir" onclick="window.print()">🖨️ Imprimir Lista de Contagem Diária (Sem Estoque Físico)</button>
     <div class="header-box">
         <div class="header-title">{titulo_imp}</div>
-        <div style="color: #475569;">Total de itens pendentes: <strong>{len(df_para_imprimir)}</strong> &nbsp;|&nbsp; Folha cega (sem saldo de estoque)</div>
+        <div style="font-size: 10px; color: #475569;">Total de itens pendentes: <strong>{len(df_para_imprimir)}</strong> &nbsp;|&nbsp; Folha cega (sem saldo de estoque)</div>
     </div>
     <table>
         <thead>
@@ -2257,17 +2288,17 @@ elif menu == "Contagem Cíclica":
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
                 st.markdown(
-                    f'<div class="metric-card"><span>Descrição</span><strong>{info_prod["descricao"] or "-"}</strong></div>',
+                    f'<div class="metric-card"><span>Descrição</span><strong style="font-size: 8px !important;">{info_prod["descricao"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v2:
                 st.markdown(
-                    f'<div class="metric-card"><span>Grupo</span><strong>{info_prod["grupo"] or "-"}</strong></div>',
+                    f'<div class="metric-card"><span>Grupo</span><strong style="font-size: 8px !important;">{info_prod["grupo"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v3:
                 st.markdown(
-                    f'<div class="metric-card"><span>Estoque Físico</span><strong>{estoque_fisico_val:,.2f}</strong></div>',
+                    f'<div class="metric-card"><span>Estoque Físico</span><strong style="font-size: 8px !important;">{estoque_fisico_val:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
 
