@@ -380,6 +380,7 @@ SPREADSHEET_ID = "1DyXafh0_uAh0oOKuhQzqBJA8jRG1gX2YvL2a_rOz8Y0"
 GID_CONFERENCIA = "0"
 GID_ESTOQUE = "593487989"
 GID_CONTAGEM_CICLICA = "326034891"
+ABA_CONTAGEM_CICLICA = "Contagem Ciclica"
 
 URL_CONFERENCIA_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_CONFERENCIA}"
 URL_ESTOQUE_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_ESTOQUE}"
@@ -532,7 +533,6 @@ def carregar_estoque_cached():
     if df_est.empty:
         return df_est
 
-    # Consolida SKUs duplicados para evitar duplicidade na sugestão e ValueError em set_index().to_dict()
     df_est = (
         df_est.groupby("produto", as_index=False)
         .agg(
@@ -545,11 +545,15 @@ def carregar_estoque_cached():
 
 @st.cache_data(ttl=180, show_spinner=False)
 def carregar_contagem_ciclica_cached():
-    """Carrega histórico de Contagem Cíclica (gid=326034891) via API ou CSV direto."""
+    """Carrega histórico de Contagem Cíclica da aba 'Contagem Ciclica' (gid=326034891)."""
     df_cc = pd.DataFrame()
     try:
         session = get_session()
-        r = session.get(f"{API_URL}?action=listar_contagem_ciclica", allow_redirects=True, timeout=25)
+        r = session.get(
+            f"{API_URL}?action=listar_contagem_ciclica&aba={requests.utils.quote(ABA_CONTAGEM_CICLICA)}",
+            allow_redirects=True,
+            timeout=25
+        )
         if r.status_code == 200:
             dados = r.json()
             if isinstance(dados, list) and len(dados) > 0:
@@ -563,6 +567,8 @@ def carregar_contagem_ciclica_cached():
         except Exception:
             return pd.DataFrame()
 
+    if not df_cc.empty:
+        df_cc = df_cc.dropna(how="all").reset_index(drop=True)
     return df_cc
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -608,6 +614,7 @@ def enviar_exclusao_remessa(remessa: str) -> dict:
 def enviar_contagem_ciclica(registro: dict) -> dict:
     payload = {
         "action": "registrar_contagem_ciclica",
+        "aba": ABA_CONTAGEM_CICLICA,
         "gid": GID_CONTAGEM_CICLICA,
         "registro": registro
     }
@@ -1165,7 +1172,6 @@ if menu == "Dashboard de Resumo":
             else:
                 st.success("🎉 Nenhuma divergência registrada no filtro atual!")
 
-        # ----------------- TABELA: QUANTIDADE TOTAL DE PRODUTOS CONFERIDOS NO MÊS -----------------
         st.write("---")
         st.markdown("##### 📦 Quantidade Total dos Produtos Conferidos no Mês")
 
@@ -2060,11 +2066,11 @@ elif menu == "Contagem Cíclica":
         else:
             df_est_unico = (
                 df_estoque.drop_duplicates(subset=["produto"], keep="last")
-                .sort_values(by=["produto", "descricao"])
+                .sort_values(by=["produto"])
                 .reset_index(drop=True)
             )
             lista_conferentes = carregar_lista_conferentes()
-            opcoes_produtos = (df_est_unico["produto"] + " - " + df_est_unico["descricao"]).tolist()
+            codigos_produtos = df_est_unico["produto"].tolist()
             mapa_estoque = df_est_unico.set_index("produto").to_dict(orient="index")
 
             col_f1, col_f2, col_f3 = st.columns(3)
@@ -2076,19 +2082,18 @@ elif menu == "Contagem Cíclica":
                 else:
                     cc_conferente = st.text_input("Conferente *", placeholder="Nome do conferente", key="cc_conferente_txt")
             with col_f3:
-                cc_prod_sel = st.selectbox("Produto *", [""] + opcoes_produtos, key="cc_prod_sel")
+                cod_prod_sel = st.selectbox("Produto *", [""] + codigos_produtos, key="cc_prod_sel")
 
-            cod_prod_sel = cc_prod_sel.split(" - ")[0].strip() if cc_prod_sel else ""
             info_prod = mapa_estoque.get(cod_prod_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
 
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
-                st.text_input("Descrição (vinculado ao Produto):", value=info_prod["descricao"], disabled=True, key="cc_desc_view")
+                st.text_input("Descrição", value=info_prod["descricao"], disabled=True, key="cc_desc_view")
             with col_v2:
-                st.text_input("Grupo (vinculado ao Produto):", value=info_prod["grupo"], disabled=True, key="cc_grupo_view")
+                st.text_input("Grupo", value=info_prod["grupo"], disabled=True, key="cc_grupo_view")
             with col_v3:
                 estoque_fisico_val = float(info_prod["estoque_fisico"])
-                st.number_input("Estoque Físico:", value=estoque_fisico_val, disabled=True, format="%.2f", key="cc_est_view")
+                st.number_input("Estoque Físico", value=estoque_fisico_val, disabled=True, format="%.2f", key="cc_est_view")
 
             col_c1, col_c2, col_c3 = st.columns(3)
             with col_c1:
@@ -2122,7 +2127,7 @@ elif menu == "Contagem Cíclica":
                         if res_cc.get("status") == "success":
                             st.success(f"✅ Contagem do produto **{cod_prod_sel}** gravada com sucesso! Diferença: **{cc_diferenca:.2f}**.")
                         else:
-                            st.error(f"Erro ao gravar na aba (gid={GID_CONTAGEM_CICLICA}): {res_cc.get('message', 'Verifique se a ação registrar_contagem_ciclica está implementada no Apps Script.')}")
+                            st.error(f"Erro ao gravar na aba '{ABA_CONTAGEM_CICLICA}' (gid={GID_CONTAGEM_CICLICA}): {res_cc.get('message', 'Verifique se a ação registrar_contagem_ciclica está implementada no Apps Script.')}")
 
         st.write("---")
         st.markdown("##### 📋 Histórico de Contagens Cíclicas")
@@ -2130,7 +2135,7 @@ elif menu == "Contagem Cíclica":
         if not df_hist_cc.empty:
             st.dataframe(df_hist_cc, hide_index=True, use_container_width=True)
         else:
-            st.info("Nenhum lançamento encontrado na aba de Contagem Cíclica até o momento.")
+            st.info(f"Nenhum lançamento encontrado na aba '{ABA_CONTAGEM_CICLICA}' até o momento.")
 
     with tab_importar_est:
         st.markdown("##### 📤 Importar Planilha Excel de Estoque Atualizado")
