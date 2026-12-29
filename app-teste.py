@@ -287,33 +287,35 @@ st.markdown("""
         display: block;
     }
 
-    /* Cartão Compacto Vinculado (mesmo tamanho de fonte das tabelas) */
+    /* Rótulo fora do input (padrão de formulário) + Caixa compacta */
+    .field-label-outside {
+        font-size: 11px !important;
+        font-weight: 600 !important;
+        color: #0f172a !important;
+        margin-bottom: 4px !important;
+        line-height: 1.2 !important;
+    }
     .metric-card-compact {
         background: #ffffff;
         border: 1px solid #e2e8f0;
-        border-radius: 6px;
+        border-radius: 5px;
         padding: 7px 10px;
         margin-bottom: 10px;
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
-    }
-    .metric-card-compact span {
-        font-size: 9px !important;
-        color: #64748b;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.4px;
-        display: block;
+        min-height: 33px;
+        display: flex;
+        align-items: center;
     }
     .metric-card-compact strong {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
         font-size: 11px !important;
         color: #0f172a;
-        margin-top: 2px;
         font-weight: 600;
         display: block;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        width: 100%;
     }
 
     /* Dica de Teclado */
@@ -2319,18 +2321,21 @@ elif menu == "Contagem Cíclica":
 
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
+                st.markdown('<div class="field-label-outside">Descrição</div>', unsafe_allow_html=True)
                 st.markdown(
-                    f'<div class="metric-card-compact"><span>Descrição</span><strong>{info_prod["descricao"] or "-"}</strong></div>',
+                    f'<div class="metric-card-compact"><strong>{info_prod["descricao"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v2:
+                st.markdown('<div class="field-label-outside">Grupo</div>', unsafe_allow_html=True)
                 st.markdown(
-                    f'<div class="metric-card-compact"><span>Grupo</span><strong>{info_prod["grupo"] or "-"}</strong></div>',
+                    f'<div class="metric-card-compact"><strong>{info_prod["grupo"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v3:
+                st.markdown('<div class="field-label-outside">Estoque Físico</div>', unsafe_allow_html=True)
                 st.markdown(
-                    f'<div class="metric-card-compact"><span>Estoque Físico</span><strong>{estoque_fisico_val:,.2f}</strong></div>',
+                    f'<div class="metric-card-compact"><strong>{estoque_fisico_val:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
 
@@ -2339,8 +2344,9 @@ elif menu == "Contagem Cíclica":
                 cc_contagem = st.number_input("Contagem *", min_value=0.0, value=0.0, step=1.0, format="%.2f", key="cc_contagem")
             with col_c2:
                 cc_diferenca = float(cc_contagem) - estoque_fisico_val
+                st.markdown('<div class="field-label-outside">Diferença (Contagem - Estoque)</div>', unsafe_allow_html=True)
                 st.markdown(
-                    f'<div class="metric-card-compact"><span>Diferença (Contagem - Estoque)</span><strong>{cc_diferenca:,.2f}</strong></div>',
+                    f'<div class="metric-card-compact"><strong>{cc_diferenca:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_c3:
