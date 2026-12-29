@@ -4,6 +4,7 @@ import numpy as np
 from datetime import datetime, timedelta
 import json
 import math
+import re
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -466,8 +467,12 @@ def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
     def _conv(val):
         if pd.isna(val):
             return 0.0
-        s = str(val).strip()
-        if s == "" or s.lower() in ["nan", "none"]:
+        s = str(val).replace("\xa0", "").replace(" ", "").strip()
+        if s == "" or s.lower() in ["nan", "none", "-"]:
+            return 0.0
+        # Mantém apenas dígitos, vírgula, ponto e sinal negativo
+        s = re.sub(r"[^0-9,.\-]", "", s)
+        if s == "" or s in ["-", ",", "."]:
             return 0.0
         if "," in s and "." in s:
             s = s.replace(".", "").replace(",", ".")
@@ -520,7 +525,6 @@ def carregar_estoque_cached():
             "estoque_fisico": df_raw.iloc[:, 4],
         })
     else:
-        # Fallback caso a resposta venha como dicionário com menos de 5 colunas
         cols_lower = {str(c).strip().lower(): c for c in df_raw.columns}
         col_prod = next((v for k, v in cols_lower.items() if any(t in k for t in ["produto", "código", "codigo", "sku"])), df_raw.columns[0])
         col_desc = next((v for k, v in cols_lower.items() if any(t in k for t in ["descri", "nome"])), df_raw.columns[1] if df_raw.shape[1] > 1 else None)
@@ -557,33 +561,50 @@ def carregar_estoque_cached():
     )
     return df_est.reset_index(drop=True)
 
-@st.cache_data(ttl=180, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def carregar_contagem_ciclica_cached():
-    """Carrega histórico de Contagem Cíclica da aba 'Contagem Ciclica' (gid=326034891)."""
-    df_cc = pd.DataFrame()
+    """
+    Carrega histórico de Contagem Cíclica DIRETAMENTE da aba 'Contagem Ciclica' (gid=326034891).
+    Se a aba não tiver lançamentos, retorna DataFrame vazio.
+    """
     try:
-        session = get_session()
-        r = session.get(
-            f"{API_URL}?action=listar_contagem_ciclica&aba={requests.utils.quote(ABA_CONTAGEM_CICLICA)}",
-            allow_redirects=True,
-            timeout=25
-        )
-        if r.status_code == 200:
-            dados = r.json()
-            if isinstance(dados, list) and len(dados) > 0:
-                df_cc = pd.DataFrame(dados)
-    except Exception:
-        pass
-
-    if df_cc.empty:
-        try:
-            df_cc = pd.read_csv(URL_CONTAGEM_CICLICA_CSV, dtype=str)
-        except Exception:
+        df_cc = pd.read_csv(URL_CONTAGEM_CICLICA_CSV, dtype=str, keep_default_na=False)
+        if df_cc.empty:
             return pd.DataFrame()
+        # Remove linhas totalmente em branco
+        mask_nao_vazia = df_cc.apply(lambda r: any(str(v).strip() != "" for v in r), axis=1)
+        df_cc = df_cc[mask_nao_vazia].reset_index(drop=True)
+        return df_cc
+    except Exception:
+        return pd.DataFrame()
 
-    if not df_cc.empty:
-        df_cc = df_cc.dropna(how="all").reset_index(drop=True)
-    return df_cc
+def extrair_codigos_contados_no_ciclo(df_hist_cc: pd.DataFrame, data_inicio: datetime) -> set:
+    """Retorna o conjunto de códigos de produto já lançados na aba 'Contagem Ciclica' no ciclo atual."""
+    if df_hist_cc is None or df_hist_cc.empty:
+        return set()
+
+    cols_lower = {str(c).strip().lower(): c for c in df_hist_cc.columns}
+    col_prod = next((v for k, v in cols_lower.items() if any(t in k for t in ["produto", "código", "codigo", "sku"])), None)
+    col_data = next((v for k, v in cols_lower.items() if "data" in k), None)
+
+    if col_prod is None and df_hist_cc.shape[1] >= 3:
+        col_prod = df_hist_cc.columns[2]  # Coluna C padrão: Produto
+    if col_data is None and df_hist_cc.shape[1] >= 1:
+        col_data = df_hist_cc.columns[0]  # Coluna A padrão: Data da Contagem
+
+    if col_prod is None:
+        return set()
+
+    df_tmp = df_hist_cc.copy()
+    df_tmp["_prod_limpo"] = df_tmp[col_prod].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+
+    if col_data is not None:
+        dt_s = pd.to_datetime(df_tmp[col_data], format="%d/%m/%Y", errors="coerce").fillna(
+            pd.to_datetime(df_tmp[col_data], errors="coerce", dayfirst=True)
+        )
+        df_tmp = df_tmp[dt_s.isna() | (dt_s >= pd.Timestamp(data_inicio.date()))]
+
+    return set(df_tmp["_prod_limpo"][df_tmp["_prod_limpo"] != ""].unique().tolist())
 
 @st.cache_data(ttl=300, show_spinner=False)
 def carregar_lista_conferentes():
@@ -830,7 +851,8 @@ def extrair_excel_estoque(uploaded_file):
 
         qtd_est = 0.0
         if idx_est is not None and idx_est < len(linha) and pd.notna(linha.iloc[idx_est]):
-            s = str(linha.iloc[idx_est]).strip()
+            s = str(linha.iloc[idx_est]).replace("\xa0", "").strip()
+            s = re.sub(r"[^0-9,.\-]", "", s)
             if "," in s and "." in s:
                 s = s.replace(".", "").replace(",", ".")
             elif "," in s:
@@ -849,36 +871,66 @@ def extrair_excel_estoque(uploaded_file):
 
     return itens
 
-def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: datetime) -> pd.DataFrame:
-    """Distribui todo o estoque para contagem em 30 dias (segunda a sexta)."""
+def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: datetime, codigos_contados: set = None) -> pd.DataFrame:
+    """
+    Distribui o estoque para contagem em 30 dias (segunda a sexta).
+    Produtos ainda NÃO lançados na aba 'Contagem Ciclica' retornam para os dias úteis
+    restantes do ciclo a partir de hoje, garantindo que nenhum item fique sem contagem.
+    """
     if df_estoque.empty:
         return pd.DataFrame()
 
-    df_estoque = df_estoque.drop_duplicates(subset=["produto"], keep="last").copy()
+    if codigos_contados is None:
+        codigos_contados = set()
 
-    dias_uteis = []
+    df_ord = df_estoque.drop_duplicates(subset=["produto"], keep="last").copy()
+    df_ord["Status Contagem"] = df_ord["produto"].apply(
+        lambda p: "✅ Contado" if p in codigos_contados else "⏳ Pendente"
+    )
+
+    hoje = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    dias_uteis_ciclo = []
     for i in range(30):
         d = data_inicio + timedelta(days=i)
         if d.weekday() < 5:
-            dias_uteis.append(d)
+            dias_uteis_ciclo.append(d)
 
-    if not dias_uteis:
+    if not dias_uteis_ciclo:
         return pd.DataFrame()
 
-    df_ord = df_estoque.sort_values(by=["grupo", "produto"]).reset_index(drop=True)
-    n_dias = len(dias_uteis)
+    # Dias úteis ainda disponíveis (hoje em diante) para redistribuir pendentes
+    dias_uteis_futuros = [d for d in dias_uteis_ciclo if d >= hoje]
+    if not dias_uteis_futuros:
+        dias_uteis_futuros = [dias_uteis_ciclo[-1]]
+
     dias_semana_pt = {0: "Segunda", 1: "Terça", 2: "Quarta", 3: "Quinta", 4: "Sexta"}
 
-    datas_atribuidas = []
-    dias_semana_atrib = []
-    for idx in range(len(df_ord)):
-        dt_alvo = dias_uteis[idx % n_dias]
-        datas_atribuidas.append(dt_alvo.strftime("%d/%m/%Y"))
-        dias_semana_atrib.append(dias_semana_pt[dt_alvo.weekday()])
+    df_contados = df_ord[df_ord["Status Contagem"] == "✅ Contado"].sort_values(by=["grupo", "produto"]).reset_index(drop=True)
+    df_pendentes = df_ord[df_ord["Status Contagem"] == "⏳ Pendente"].sort_values(by=["grupo", "produto"]).reset_index(drop=True)
 
-    df_ord["Data Prevista"] = datas_atribuidas
-    df_ord["Dia da Semana"] = dias_semana_atrib
-    return df_ord
+    # Redistribui TODOS os pendentes nos dias úteis restantes para que nenhum fique para trás
+    if not df_pendentes.empty:
+        n_fut = len(dias_uteis_futuros)
+        datas_p, dias_sem_p = [], []
+        for idx in range(len(df_pendentes)):
+            dt_alvo = dias_uteis_futuros[idx % n_fut]
+            datas_p.append(dt_alvo.strftime("%d/%m/%Y"))
+            dias_sem_p.append(dias_semana_pt[dt_alvo.weekday()])
+        df_pendentes["Data Prevista"] = datas_p
+        df_pendentes["Dia da Semana"] = dias_sem_p
+
+    if not df_contados.empty:
+        n_all = len(dias_uteis_ciclo)
+        datas_c, dias_sem_c = [], []
+        for idx in range(len(df_contados)):
+            dt_alvo = dias_uteis_ciclo[idx % n_all]
+            datas_c.append(dt_alvo.strftime("%d/%m/%Y"))
+            dias_sem_c.append(dias_semana_pt[dt_alvo.weekday()])
+        df_contados["Data Prevista"] = datas_c
+        df_contados["Dia da Semana"] = dias_sem_c
+
+    df_final = pd.concat([df_pendentes, df_contados], ignore_index=True)
+    return df_final
 
 # --- 5. NAVEGAÇÃO SUPERIOR ENVOLVIDA EM CONTAINER (TOP BAR SLIM) ---
 if "menu_selecionado" not in st.session_state:
@@ -2017,6 +2069,7 @@ elif menu == "Contagem Cíclica":
     ])
 
     df_estoque = carregar_estoque_cached()
+    df_hist_cc = carregar_contagem_ciclica_cached()
 
     with tab_cronograma:
         if df_estoque.empty:
@@ -2026,10 +2079,15 @@ elif menu == "Contagem Cíclica":
             with col_d1:
                 data_inicio_ciclo = st.date_input("Data de Início do Ciclo (30 dias):", value=datetime.now().date(), key="dt_ini_ciclo")
             
-            df_cronograma = gerar_cronograma_ciclico_30_dias(df_estoque, datetime.combine(data_inicio_ciclo, datetime.min.time()))
+            dt_ini_dt = datetime.combine(data_inicio_ciclo, datetime.min.time())
+            codigos_contados_ciclo = extrair_codigos_contados_no_ciclo(df_hist_cc, dt_ini_dt)
+            df_cronograma = gerar_cronograma_ciclico_30_dias(df_estoque, dt_ini_dt, codigos_contados_ciclo)
 
             if not df_cronograma.empty:
-                dias_unicos_ciclo = df_cronograma["Data Prevista"].unique().tolist()
+                dias_unicos_ciclo = sorted(
+                    df_cronograma["Data Prevista"].unique().tolist(),
+                    key=lambda x: datetime.strptime(x, "%d/%m/%Y")
+                )
                 hoje_str = datetime.now().strftime("%d/%m/%Y")
                 idx_dia_hoje = dias_unicos_ciclo.index(hoje_str) if hoje_str in dias_unicos_ciclo else 0
 
@@ -2040,6 +2098,9 @@ elif menu == "Contagem Cíclica":
                         index=idx_dia_hoje + 1 if hoje_str in dias_unicos_ciclo else 0
                     )
 
+                qtd_contados = int((df_cronograma["Status Contagem"] == "✅ Contado").sum())
+                qtd_pendentes = int((df_cronograma["Status Contagem"] == "⏳ Pendente").sum())
+
                 st.markdown(f"""
                 <div class="metric-container">
                     <div class="metric-card" style="border-top: 3px solid #1d4ed8;">
@@ -2047,12 +2108,16 @@ elif menu == "Contagem Cíclica":
                         <strong>{len(df_cronograma)}</strong>
                     </div>
                     <div class="metric-card" style="border-top: 3px solid #059669;">
-                        <span>Dias Úteis (Seg-Sex)</span>
-                        <strong>{len(dias_unicos_ciclo)} dias</strong>
+                        <span>Já Contados</span>
+                        <strong style="color: #059669;">{qtd_contados}</strong>
+                    </div>
+                    <div class="metric-card" style="border-top: 3px solid #d97706;">
+                        <span>Pendentes (Na Fila)</span>
+                        <strong style="color: #d97706;">{qtd_pendentes}</strong>
                     </div>
                     <div class="metric-card" style="border-top: 3px solid #64748b;">
-                        <span>Média Diária</span>
-                        <strong>{math.ceil(len(df_cronograma) / max(1, len(dias_unicos_ciclo)))} itens/dia</strong>
+                        <span>Média Diária (Pendentes)</span>
+                        <strong>{math.ceil(qtd_pendentes / max(1, len(dias_unicos_ciclo)))} itens/dia</strong>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -2060,10 +2125,11 @@ elif menu == "Contagem Cíclica":
                 df_ciclo_show = df_cronograma if dia_filtro_ciclo == "TODOS OS DIAS (CICLO COMPLETO)" else df_cronograma[df_cronograma["Data Prevista"] == dia_filtro_ciclo]
 
                 st.dataframe(
-                    df_ciclo_show[["Data Prevista", "Dia da Semana", "produto", "descricao", "grupo", "estoque_fisico"]],
+                    df_ciclo_show[["Data Prevista", "Dia da Semana", "Status Contagem", "produto", "descricao", "grupo", "estoque_fisico"]],
                     column_config={
                         "Data Prevista": "Data",
                         "Dia da Semana": "Dia",
+                        "Status Contagem": "Status",
                         "produto": "Produto",
                         "descricao": "Descrição",
                         "grupo": "Grupo",
@@ -2073,22 +2139,25 @@ elif menu == "Contagem Cíclica":
                     use_container_width=True
                 )
 
-                # --- OPÇÃO DE IMPRESSÃO CEGA (SEM ESTOQUE FÍSICO) ---
-                with st.expander("🖨️ Imprimir Lista de Contagem Diária (Sem Estoque Físico)"):
-                    titulo_imp = f"CONTAGEM CÍCLICA - {dia_filtro_ciclo}"
-                    linhas_cc_html = ""
-                    for _, row in df_ciclo_show.iterrows():
-                        linhas_cc_html += (
-                            "<tr>"
-                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['Data Prevista']}</td>"
-                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-weight: 700; font-size: 9.5px;'>{row['produto']}</td>"
-                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['descricao']}</td>"
-                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['grupo']}</td>"
-                            "<td style='border: 1px solid #94a3b8; padding: 4px 6px; height: 22px;'></td>"
-                            "</tr>"
-                        )
+                # --- IMPRESSÃO DIRETA DA LISTA (SEM ESTOQUE FÍSICO, APENAS PENDENTES) ---
+                df_para_imprimir = df_ciclo_show[df_ciclo_show["Status Contagem"] == "⏳ Pendente"].copy()
+                if df_para_imprimir.empty:
+                    df_para_imprimir = df_ciclo_show.copy()
 
-                    html_imp_cc = f"""<!DOCTYPE html>
+                titulo_imp = f"CONTAGEM CÍCLICA - {dia_filtro_ciclo}"
+                linhas_cc_html = ""
+                for _, row in df_para_imprimir.iterrows():
+                    linhas_cc_html += (
+                        "<tr>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['Data Prevista']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-weight: 700; font-size: 9.5px;'>{row['produto']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['descricao']}</td>"
+                        f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['grupo']}</td>"
+                        "<td style='border: 1px solid #94a3b8; padding: 4px 6px; height: 22px;'></td>"
+                        "</tr>"
+                    )
+
+                html_imp_cc = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
@@ -2135,12 +2204,16 @@ elif menu == "Contagem Cíclica":
             background: #1d4ed8;
             color: white;
             border: none;
-            padding: 7px 16px;
-            font-size: 11px;
-            font-weight: 600;
-            border-radius: 5px;
+            padding: 8px 18px;
+            font-size: 11.5px;
+            font-weight: 700;
+            border-radius: 6px;
             cursor: pointer;
-            margin-bottom: 8px;
+            margin-bottom: 10px;
+            box-shadow: 0 2px 6px rgba(29, 78, 216, 0.3);
+        }}
+        .btn-imprimir:hover {{
+            background: #1e40af;
         }}
         @media print {{
             .btn-imprimir {{ display: none !important; }}
@@ -2150,10 +2223,10 @@ elif menu == "Contagem Cíclica":
     </style>
 </head>
 <body>
-    <button class="btn-imprimir" onclick="window.print()">🖨️ Imprimir Folha de Contagem</button>
+    <button class="btn-imprimir" onclick="window.print()">🖨️ Imprimir Lista de Contagem Diária (Sem Estoque Físico)</button>
     <div class="header-box">
         <div class="header-title">{titulo_imp}</div>
-        <div style="font-size: 10px; color: #475569;">Total de itens: <strong>{len(df_ciclo_show)}</strong> &nbsp;|&nbsp; Folha cega (sem saldo de estoque)</div>
+        <div style="font-size: 10px; color: #475569;">Total de itens pendentes: <strong>{len(df_para_imprimir)}</strong> &nbsp;|&nbsp; Folha cega (sem saldo de estoque)</div>
     </div>
     <table>
         <thead>
@@ -2175,8 +2248,9 @@ elif menu == "Contagem Cíclica":
     </div>
 </body>
 </html>"""
-                    altura_cc = max(320, 120 + (len(df_ciclo_show) * 26))
-                    components.html(html_imp_cc, height=altura_cc, scrolling=True)
+                st.write("---")
+                altura_cc = max(320, 120 + (len(df_para_imprimir) * 26))
+                components.html(html_imp_cc, height=altura_cc, scrolling=True)
 
     with tab_lancar:
         st.markdown("##### 📝 Registrar Contagem Cíclica")
@@ -2204,23 +2278,22 @@ elif menu == "Contagem Cíclica":
                 cod_prod_sel = st.selectbox("Produto *", [""] + codigos_produtos, key="cc_prod_sel")
 
             info_prod = mapa_estoque.get(cod_prod_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
-            estoque_fisico_val = float(info_prod["estoque_fisico"])
+            estoque_fisico_val = float(info_prod["estoque_fisico"]) if info_prod["estoque_fisico"] is not None else 0.0
 
-            # Keys dinâmicas vinculadas ao código selecionado para garantir atualização imediata
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
-                st.text_input("Descrição", value=info_prod["descricao"], disabled=True, key=f"cc_desc_view_{cod_prod_sel}")
+                st.text_input("Descrição", value=str(info_prod["descricao"]), disabled=True, key=f"cc_desc_view_{cod_prod_sel}")
             with col_v2:
-                st.text_input("Grupo", value=info_prod["grupo"], disabled=True, key=f"cc_grupo_view_{cod_prod_sel}")
+                st.text_input("Grupo", value=str(info_prod["grupo"]), disabled=True, key=f"cc_grupo_view_{cod_prod_sel}")
             with col_v3:
-                st.number_input("Estoque Físico", value=estoque_fisico_val, disabled=True, format="%.2f", key=f"cc_est_view_{cod_prod_sel}")
+                st.number_input("Estoque Físico", value=float(estoque_fisico_val), disabled=True, format="%.2f", key=f"cc_est_view_{cod_prod_sel}_{estoque_fisico_val}")
 
             col_c1, col_c2, col_c3 = st.columns(3)
             with col_c1:
                 cc_contagem = st.number_input("Contagem *", min_value=0.0, value=0.0, step=1.0, format="%.2f", key="cc_contagem")
             with col_c2:
                 cc_diferenca = float(cc_contagem) - estoque_fisico_val
-                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key=f"cc_dif_view_{cod_prod_sel}_{cc_contagem}")
+                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key=f"cc_dif_view_{cod_prod_sel}_{cc_contagem}_{estoque_fisico_val}")
             with col_c3:
                 cc_acerto = st.selectbox("Feito Acerto? *", ["Não", "Sim"], key="cc_acerto")
 
@@ -2251,7 +2324,6 @@ elif menu == "Contagem Cíclica":
 
         st.write("---")
         st.markdown("##### 📋 Histórico de Contagens Cíclicas")
-        df_hist_cc = carregar_contagem_ciclica_cached()
         if not df_hist_cc.empty:
             st.dataframe(df_hist_cc, hide_index=True, use_container_width=True)
         else:
