@@ -108,19 +108,21 @@ st.markdown("""
         text-transform: uppercase;
     }
 
-    /* BOTÕES DA TOPBAR: Altura Reduzida e Tipografia Ajustada */
+    /* BOTÕES DA TOPBAR: Altura Reduzida e Tipografia Compacta Sem Corte */
     .nav-btn-active button,
     .nav-btn-inactive button,
     .nav-btn-sync button {
-        height: 26px !important;
-        min-height: 26px !important;
-        max-height: 26px !important;
-        padding: 0 4px !important;
+        height: 28px !important;
+        min-height: 28px !important;
+        max-height: 28px !important;
+        padding: 0 6px !important;
         font-size: 10px !important;
         font-weight: 600 !important;
         border-radius: 5px !important;
-        letter-spacing: -0.2px !important;
+        letter-spacing: -0.15px !important;
         white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
         display: inline-flex !important;
         align-items: center !important;
         justify-content: center !important;
@@ -131,6 +133,7 @@ st.markdown("""
     .nav-btn-sync button * {
         font-size: 10px !important;
         line-height: 1 !important;
+        white-space: nowrap !important;
     }
 
     /* BOTÃO ATIVO: Destaque Azul Primário com Foco Nítido */
@@ -282,6 +285,35 @@ st.markdown("""
         margin-top: 2px;
         font-weight: 700;
         display: block;
+    }
+
+    /* Cartão Compacto Vinculado (mesmo tamanho de fonte das tabelas) */
+    .metric-card-compact {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+        padding: 7px 10px;
+        margin-bottom: 10px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+    }
+    .metric-card-compact span {
+        font-size: 9px !important;
+        color: #64748b;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+        display: block;
+    }
+    .metric-card-compact strong {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+        font-size: 11px !important;
+        color: #0f172a;
+        margin-top: 2px;
+        font-weight: 600;
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 
     /* Dica de Teclado */
@@ -936,11 +968,11 @@ if "menu_selecionado" not in st.session_state:
 opcoes_menu = [
     ("📊 Dashboard", "Dashboard de Resumo"),
     ("📥 Importar", "Importar Remessa"),
-    ("🖨️ Folha Cega", "Folha de Impressão Cega"),
+    ("🖨️ Folha", "Folha de Impressão Cega"),
     ("🔍 Conferir", "Digitar Conferência Cega"),
     ("🛒 Compras", "Gestão de Compras"),
     ("🔁 Cíclica", "Contagem Cíclica"),
-    ("👤 Conferentes", "Cadastrar Novo Conferente")
+    ("👤 Equipe", "Cadastrar Novo Conferente")
 ]
 
 img_b64 = carregar_imagem_base64("Logotipo.png")
@@ -953,7 +985,7 @@ with st.container(border=True):
     st.markdown('<div class="topbar-wrapper-marker" style="display:none;"></div>', unsafe_allow_html=True)
     
     col_brand, c1, c2, c3, c4, c5, c6, c7, col_sync = st.columns(
-        [2.0, 0.95, 0.85, 0.95, 0.85, 0.85, 0.85, 0.95, 0.35],
+        [1.8, 1.0, 0.9, 0.85, 0.9, 0.9, 0.85, 0.9, 0.4],
         vertical_alignment="center"
     )
 
@@ -2288,17 +2320,17 @@ elif menu == "Contagem Cíclica":
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
                 st.markdown(
-                    f'<div class="metric-card"><span>Descrição</span><strong style="font-size: 8px !important;">{info_prod["descricao"] or "-"}</strong></div>',
+                    f'<div class="metric-card-compact"><span>Descrição</span><strong>{info_prod["descricao"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v2:
                 st.markdown(
-                    f'<div class="metric-card"><span>Grupo</span><strong style="font-size: 8px !important;">{info_prod["grupo"] or "-"}</strong></div>',
+                    f'<div class="metric-card-compact"><span>Grupo</span><strong>{info_prod["grupo"] or "-"}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_v3:
                 st.markdown(
-                    f'<div class="metric-card"><span>Estoque Físico</span><strong style="font-size: 8px !important;">{estoque_fisico_val:,.2f}</strong></div>',
+                    f'<div class="metric-card-compact"><span>Estoque Físico</span><strong>{estoque_fisico_val:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
 
@@ -2308,7 +2340,7 @@ elif menu == "Contagem Cíclica":
             with col_c2:
                 cc_diferenca = float(cc_contagem) - estoque_fisico_val
                 st.markdown(
-                    f'<div class="metric-card"><span>Diferença (Contagem - Estoque)</span><strong>{cc_diferenca:,.2f}</strong></div>',
+                    f'<div class="metric-card-compact"><span>Diferença (Contagem - Estoque)</span><strong>{cc_diferenca:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
             with col_c3:
