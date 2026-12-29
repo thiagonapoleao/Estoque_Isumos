@@ -470,7 +470,6 @@ def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
         s = str(val).replace("\xa0", "").replace(" ", "").strip()
         if s == "" or s.lower() in ["nan", "none", "-"]:
             return 0.0
-        # Mantém apenas dígitos, vírgula, ponto e sinal negativo
         s = re.sub(r"[^0-9,.\-]", "", s)
         if s == "" or s in ["-", ",", "."]:
             return 0.0
@@ -495,13 +494,11 @@ def carregar_estoque_cached():
     """
     df_raw = pd.DataFrame()
 
-    # 1. Lê direto do CSV exportado (garante ordem exata das colunas A, B, C, D, E)
     try:
         df_raw = pd.read_csv(URL_ESTOQUE_CSV, dtype=str, keep_default_na=False)
     except Exception:
         df_raw = pd.DataFrame()
 
-    # 2. Fallback via Apps Script caso o CSV direto não responda
     if df_raw.empty:
         try:
             session = get_session()
@@ -516,7 +513,6 @@ def carregar_estoque_cached():
     if df_raw.empty:
         return pd.DataFrame()
 
-    # Mapeamento posicional exato: A=0 (Produto), B=1 (Descrição), C=2 (Grupo), E=4 (Estoque Físico)
     if df_raw.shape[1] >= 5:
         df_est = pd.DataFrame({
             "produto": df_raw.iloc[:, 0],
@@ -550,7 +546,6 @@ def carregar_estoque_cached():
     if df_est.empty:
         return df_est
 
-    # Consolida SKUs duplicados mantendo descrição/grupo preenchidos e somando o saldo
     df_est = (
         df_est.groupby("produto", as_index=False)
         .agg(
@@ -571,7 +566,6 @@ def carregar_contagem_ciclica_cached():
         df_cc = pd.read_csv(URL_CONTAGEM_CICLICA_CSV, dtype=str, keep_default_na=False)
         if df_cc.empty:
             return pd.DataFrame()
-        # Remove linhas totalmente em branco
         mask_nao_vazia = df_cc.apply(lambda r: any(str(v).strip() != "" for v in r), axis=1)
         df_cc = df_cc[mask_nao_vazia].reset_index(drop=True)
         return df_cc
@@ -579,7 +573,7 @@ def carregar_contagem_ciclica_cached():
         return pd.DataFrame()
 
 def extrair_codigos_contados_no_ciclo(df_hist_cc: pd.DataFrame, data_inicio: datetime) -> set:
-    """Retorna o conjunto de códigos de produto já lançados na aba 'Contagem Ciclica' no ciclo atual."""
+    """Retorna o conjunto de códigos de produto já lançados na aba 'Contagem Ciclica' no ciclo de 3 meses."""
     if df_hist_cc is None or df_hist_cc.empty:
         return set()
 
@@ -588,9 +582,9 @@ def extrair_codigos_contados_no_ciclo(df_hist_cc: pd.DataFrame, data_inicio: dat
     col_data = next((v for k, v in cols_lower.items() if "data" in k), None)
 
     if col_prod is None and df_hist_cc.shape[1] >= 3:
-        col_prod = df_hist_cc.columns[2]  # Coluna C padrão: Produto
+        col_prod = df_hist_cc.columns[2]
     if col_data is None and df_hist_cc.shape[1] >= 1:
-        col_data = df_hist_cc.columns[0]  # Coluna A padrão: Data da Contagem
+        col_data = df_hist_cc.columns[0]
 
     if col_prod is None:
         return set()
@@ -871,9 +865,9 @@ def extrair_excel_estoque(uploaded_file):
 
     return itens
 
-def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: datetime, codigos_contados: set = None) -> pd.DataFrame:
+def gerar_cronograma_ciclico_3_meses(df_estoque: pd.DataFrame, data_inicio: datetime, codigos_contados: set = None) -> pd.DataFrame:
     """
-    Distribui o estoque para contagem em 30 dias (segunda a sexta).
+    Distribui o estoque para contagem em 3 meses (90 dias, segunda a sexta).
     Produtos ainda NÃO lançados na aba 'Contagem Ciclica' retornam para os dias úteis
     restantes do ciclo a partir de hoje, garantindo que nenhum item fique sem contagem.
     """
@@ -890,7 +884,7 @@ def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: date
 
     hoje = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     dias_uteis_ciclo = []
-    for i in range(30):
+    for i in range(90):
         d = data_inicio + timedelta(days=i)
         if d.weekday() < 5:
             dias_uteis_ciclo.append(d)
@@ -898,7 +892,6 @@ def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: date
     if not dias_uteis_ciclo:
         return pd.DataFrame()
 
-    # Dias úteis ainda disponíveis (hoje em diante) para redistribuir pendentes
     dias_uteis_futuros = [d for d in dias_uteis_ciclo if d >= hoje]
     if not dias_uteis_futuros:
         dias_uteis_futuros = [dias_uteis_ciclo[-1]]
@@ -908,7 +901,6 @@ def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: date
     df_contados = df_ord[df_ord["Status Contagem"] == "✅ Contado"].sort_values(by=["grupo", "produto"]).reset_index(drop=True)
     df_pendentes = df_ord[df_ord["Status Contagem"] == "⏳ Pendente"].sort_values(by=["grupo", "produto"]).reset_index(drop=True)
 
-    # Redistribui TODOS os pendentes nos dias úteis restantes para que nenhum fique para trás
     if not df_pendentes.empty:
         n_fut = len(dias_uteis_futuros)
         datas_p, dias_sem_p = [], []
@@ -2056,14 +2048,14 @@ elif menu == "Gestão de Compras":
         )
 
 # ==============================================================================
-# OPÇÃO: CONTAGEM CÍCLICA (CRONOGRAMA 30 DIAS + LANÇAMENTO + IMPORTAR ESTOQUE)
+# OPÇÃO: CONTAGEM CÍCLICA (CRONOGRAMA 3 MESES + LANÇAMENTO + IMPORTAR ESTOQUE)
 # ==============================================================================
 elif menu == "Contagem Cíclica":
     st.markdown('<div class="main-title">🔁 Contagem Cíclica & Atualização de Estoque</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-title">Planejamento diário (segunda a sexta em 30 dias), lançamento de contagens e importação do estoque atualizado.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-title">Planejamento diário (segunda a sexta em 3 meses), lançamento de contagens e importação do estoque atualizado.</div>', unsafe_allow_html=True)
 
     tab_cronograma, tab_lancar, tab_importar_est = st.tabs([
-        "📅 Sugestão de Contagem Diária (30 dias)",
+        "📅 Sugestão de Contagem Diária (3 meses)",
         "📝 Lançar Contagem Cíclica",
         "📤 Importar Estoque Atualizado (Excel)"
     ])
@@ -2077,11 +2069,11 @@ elif menu == "Contagem Cíclica":
         else:
             col_d1, col_d2 = st.columns([1.5, 2.5])
             with col_d1:
-                data_inicio_ciclo = st.date_input("Data de Início do Ciclo (30 dias):", value=datetime.now().date(), key="dt_ini_ciclo")
+                data_inicio_ciclo = st.date_input("Data de Início do Ciclo (3 meses):", value=datetime.now().date(), key="dt_ini_ciclo")
             
             dt_ini_dt = datetime.combine(data_inicio_ciclo, datetime.min.time())
             codigos_contados_ciclo = extrair_codigos_contados_no_ciclo(df_hist_cc, dt_ini_dt)
-            df_cronograma = gerar_cronograma_ciclico_30_dias(df_estoque, dt_ini_dt, codigos_contados_ciclo)
+            df_cronograma = gerar_cronograma_ciclico_3_meses(df_estoque, dt_ini_dt, codigos_contados_ciclo)
 
             if not df_cronograma.empty:
                 dias_unicos_ciclo = sorted(
@@ -2139,12 +2131,11 @@ elif menu == "Contagem Cíclica":
                     use_container_width=True
                 )
 
-                # --- IMPRESSÃO DIRETA DA LISTA (SEM ESTOQUE FÍSICO, APENAS PENDENTES) ---
                 df_para_imprimir = df_ciclo_show[df_ciclo_show["Status Contagem"] == "⏳ Pendente"].copy()
                 if df_para_imprimir.empty:
                     df_para_imprimir = df_ciclo_show.copy()
 
-                titulo_imp = f"CONTAGEM CÍCLICA - {dia_filtro_ciclo}"
+                titulo_imp = f"CONTAGEM CÍCLICA (3 MESES) - {dia_filtro_ciclo}"
                 linhas_cc_html = ""
                 for _, row in df_para_imprimir.iterrows():
                     linhas_cc_html += (
