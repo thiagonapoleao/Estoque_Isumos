@@ -481,44 +481,57 @@ def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
 
 @st.cache_data(ttl=180, show_spinner=False)
 def carregar_estoque_cached():
-    """Carrega a aba de Estoque (gid=593487989) via API ou CSV direto, deduplicada por produto."""
-    df_est = pd.DataFrame()
-    try:
-        session = get_session()
-        r = session.get(f"{API_URL}?action=listar_estoque", allow_redirects=True, timeout=25)
-        if r.status_code == 200:
-            dados = r.json()
-            if isinstance(dados, list) and len(dados) > 0:
-                df_est = pd.DataFrame(dados)
-    except Exception:
-        pass
+    """
+    Carrega a aba de Estoque (gid=593487989) respeitando as colunas fixas:
+    Coluna A (idx 0): Produto
+    Coluna B (idx 1): Descrição
+    Coluna C (idx 2): Grupo
+    Coluna E (idx 4): Estoque Físico
+    """
+    df_raw = pd.DataFrame()
 
-    if df_est.empty:
+    # 1. Lê direto do CSV exportado (garante ordem exata das colunas A, B, C, D, E)
+    try:
+        df_raw = pd.read_csv(URL_ESTOQUE_CSV, dtype=str, keep_default_na=False)
+    except Exception:
+        df_raw = pd.DataFrame()
+
+    # 2. Fallback via Apps Script caso o CSV direto não responda
+    if df_raw.empty:
         try:
-            df_est = pd.read_csv(URL_ESTOQUE_CSV, dtype=str)
+            session = get_session()
+            r = session.get(f"{API_URL}?action=listar_estoque", allow_redirects=True, timeout=25)
+            if r.status_code == 200:
+                dados = r.json()
+                if isinstance(dados, list) and len(dados) > 0:
+                    df_raw = pd.DataFrame(dados)
         except Exception:
             return pd.DataFrame()
 
-    if df_est.empty:
-        return df_est
+    if df_raw.empty:
+        return pd.DataFrame()
 
-    mapa_cols = {}
-    for col in df_est.columns:
-        c = str(col).strip().lower()
-        if any(k in c for k in ["produto", "código", "codigo", "sku"]) and "produto" not in mapa_cols.values():
-            mapa_cols[col] = "produto"
-        elif any(k in c for k in ["descri", "nome", "item"]) and "descricao" not in mapa_cols.values():
-            mapa_cols[col] = "descricao"
-        elif any(k in c for k in ["grupo", "categoria", "familia", "família"]) and "grupo" not in mapa_cols.values():
-            mapa_cols[col] = "grupo"
-        elif any(k in c for k in ["estoque", "saldo", "fisico", "físico", "quant", "qtd"]) and "estoque_fisico" not in mapa_cols.values():
-            mapa_cols[col] = "estoque_fisico"
-
-    df_est = df_est.rename(columns=mapa_cols)
-
-    for col_req in ["produto", "descricao", "grupo", "estoque_fisico"]:
-        if col_req not in df_est.columns:
-            df_est[col_req] = "" if col_req != "estoque_fisico" else 0.0
+    # Mapeamento posicional exato: A=0 (Produto), B=1 (Descrição), C=2 (Grupo), E=4 (Estoque Físico)
+    if df_raw.shape[1] >= 5:
+        df_est = pd.DataFrame({
+            "produto": df_raw.iloc[:, 0],
+            "descricao": df_raw.iloc[:, 1],
+            "grupo": df_raw.iloc[:, 2],
+            "estoque_fisico": df_raw.iloc[:, 4],
+        })
+    else:
+        # Fallback caso a resposta venha como dicionário com menos de 5 colunas
+        cols_lower = {str(c).strip().lower(): c for c in df_raw.columns}
+        col_prod = next((v for k, v in cols_lower.items() if any(t in k for t in ["produto", "código", "codigo", "sku"])), df_raw.columns[0])
+        col_desc = next((v for k, v in cols_lower.items() if any(t in k for t in ["descri", "nome"])), df_raw.columns[1] if df_raw.shape[1] > 1 else None)
+        col_grupo = next((v for k, v in cols_lower.items() if any(t in k for t in ["grupo", "categoria"])), df_raw.columns[2] if df_raw.shape[1] > 2 else None)
+        col_est = next((v for k, v in cols_lower.items() if any(t in k for t in ["estoque", "saldo", "fisico", "físico", "qtd", "quant"])), df_raw.columns[-1])
+        df_est = pd.DataFrame({
+            "produto": df_raw[col_prod],
+            "descricao": df_raw[col_desc] if col_desc else "",
+            "grupo": df_raw[col_grupo] if col_grupo else "GERAL",
+            "estoque_fisico": df_raw[col_est],
+        })
 
     df_est["produto"] = df_est["produto"].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
     df_est["descricao"] = df_est["descricao"].fillna("").astype(str).str.strip()
@@ -533,6 +546,7 @@ def carregar_estoque_cached():
     if df_est.empty:
         return df_est
 
+    # Consolida SKUs duplicados mantendo descrição/grupo preenchidos e somando o saldo
     df_est = (
         df_est.groupby("produto", as_index=False)
         .agg(
@@ -2059,6 +2073,111 @@ elif menu == "Contagem Cíclica":
                     use_container_width=True
                 )
 
+                # --- OPÇÃO DE IMPRESSÃO CEGA (SEM ESTOQUE FÍSICO) ---
+                with st.expander("🖨️ Imprimir Lista de Contagem Diária (Sem Estoque Físico)"):
+                    titulo_imp = f"CONTAGEM CÍCLICA - {dia_filtro_ciclo}"
+                    linhas_cc_html = ""
+                    for _, row in df_ciclo_show.iterrows():
+                        linhas_cc_html += (
+                            "<tr>"
+                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['Data Prevista']}</td>"
+                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-weight: 700; font-size: 9.5px;'>{row['produto']}</td>"
+                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['descricao']}</td>"
+                            f"<td style='border: 1px solid #94a3b8; padding: 4px 6px; font-size: 9.5px;'>{row['grupo']}</td>"
+                            "<td style='border: 1px solid #94a3b8; padding: 4px 6px; height: 22px;'></td>"
+                            "</tr>"
+                        )
+
+                    html_imp_cc = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            color: #0f172a;
+            margin: 0;
+            padding: 4px;
+            background: #ffffff;
+        }}
+        .header-box {{
+            border-bottom: 2px solid #1d4ed8;
+            padding-bottom: 6px;
+            margin-bottom: 8px;
+        }}
+        .header-title {{
+            font-size: 13px;
+            font-weight: 800;
+            color: #1d4ed8;
+            text-transform: uppercase;
+        }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 6px;
+        }}
+        th {{
+            border: 1px solid #1d4ed8;
+            background-color: #eff6ff;
+            padding: 5px 6px;
+            font-size: 10px;
+            text-align: left;
+            color: #1e40af;
+        }}
+        .signature-box {{
+            margin-top: 24px;
+            display: flex;
+            justify-content: space-between;
+            font-size: 9.5px;
+            color: #475569;
+        }}
+        .btn-imprimir {{
+            background: #1d4ed8;
+            color: white;
+            border: none;
+            padding: 7px 16px;
+            font-size: 11px;
+            font-weight: 600;
+            border-radius: 5px;
+            cursor: pointer;
+            margin-bottom: 8px;
+        }}
+        @media print {{
+            .btn-imprimir {{ display: none !important; }}
+            body {{ padding: 0; }}
+            @page {{ margin: 6mm; }}
+        }}
+    </style>
+</head>
+<body>
+    <button class="btn-imprimir" onclick="window.print()">🖨️ Imprimir Folha de Contagem</button>
+    <div class="header-box">
+        <div class="header-title">{titulo_imp}</div>
+        <div style="font-size: 10px; color: #475569;">Total de itens: <strong>{len(df_ciclo_show)}</strong> &nbsp;|&nbsp; Folha cega (sem saldo de estoque)</div>
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th style="width: 12%;">DATA</th>
+                <th style="width: 14%;">PRODUTO</th>
+                <th style="width: 40%;">DESCRIÇÃO</th>
+                <th style="width: 16%;">GRUPO</th>
+                <th style="width: 18%; text-align: center;">CONTAGEM</th>
+            </tr>
+        </thead>
+        <tbody>
+            {linhas_cc_html}
+        </tbody>
+    </table>
+    <div class="signature-box">
+        <div>Assinatura do Conferente: _____________________________________</div>
+        <div>Data da Contagem: ____/____/________</div>
+    </div>
+</body>
+</html>"""
+                    altura_cc = max(320, 120 + (len(df_ciclo_show) * 26))
+                    components.html(html_imp_cc, height=altura_cc, scrolling=True)
+
     with tab_lancar:
         st.markdown("##### 📝 Registrar Contagem Cíclica")
         if df_estoque.empty:
@@ -2085,22 +2204,23 @@ elif menu == "Contagem Cíclica":
                 cod_prod_sel = st.selectbox("Produto *", [""] + codigos_produtos, key="cc_prod_sel")
 
             info_prod = mapa_estoque.get(cod_prod_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
+            estoque_fisico_val = float(info_prod["estoque_fisico"])
 
+            # Keys dinâmicas vinculadas ao código selecionado para garantir atualização imediata
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
-                st.text_input("Descrição", value=info_prod["descricao"], disabled=True, key="cc_desc_view")
+                st.text_input("Descrição", value=info_prod["descricao"], disabled=True, key=f"cc_desc_view_{cod_prod_sel}")
             with col_v2:
-                st.text_input("Grupo", value=info_prod["grupo"], disabled=True, key="cc_grupo_view")
+                st.text_input("Grupo", value=info_prod["grupo"], disabled=True, key=f"cc_grupo_view_{cod_prod_sel}")
             with col_v3:
-                estoque_fisico_val = float(info_prod["estoque_fisico"])
-                st.number_input("Estoque Físico", value=estoque_fisico_val, disabled=True, format="%.2f", key="cc_est_view")
+                st.number_input("Estoque Físico", value=estoque_fisico_val, disabled=True, format="%.2f", key=f"cc_est_view_{cod_prod_sel}")
 
             col_c1, col_c2, col_c3 = st.columns(3)
             with col_c1:
                 cc_contagem = st.number_input("Contagem *", min_value=0.0, value=0.0, step=1.0, format="%.2f", key="cc_contagem")
             with col_c2:
                 cc_diferenca = float(cc_contagem) - estoque_fisico_val
-                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key="cc_dif_view")
+                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key=f"cc_dif_view_{cod_prod_sel}_{cc_contagem}")
             with col_c3:
                 cc_acerto = st.selectbox("Feito Acerto? *", ["Não", "Sim"], key="cc_acerto")
 
