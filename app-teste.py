@@ -1,7 +1,9 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+import numpy as np
+from datetime import datetime, timedelta
 import json
+import math
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -372,8 +374,16 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 2. CONFIGURAÇÃO DA API & SESSÃO RESILIENTE ---
+# --- 2. CONFIGURAÇÃO DA API, LINKS DA PLANILHA & SESSÃO RESILIENTE ---
 API_URL = "https://script.google.com/macros/s/AKfycbx6Dvaz55Vd9gzOmG5HHhvdrkRSF9w1kx4Ie7mxrWcQnjjOj1rf0ND7JIGEb1Jk-yCi/exec"
+SPREADSHEET_ID = "1DyXafh0_uAh0oOKuhQzqBJA8jRG1gX2YvL2a_rOz8Y0"
+GID_CONFERENCIA = "0"
+GID_ESTOQUE = "593487989"
+GID_CONTAGEM_CICLICA = "326034891"
+
+URL_CONFERENCIA_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_CONFERENCIA}"
+URL_ESTOQUE_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_ESTOQUE}"
+URL_CONTAGEM_CICLICA_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_CONTAGEM_CICLICA}"
 
 def get_session():
     session = requests.Session()
@@ -388,7 +398,7 @@ def get_session():
     session.mount("http://", adapter)
     return session
 
-# --- 3. COMUNICAÇÃO HTTP COM GOOGLE APPS SCRIPT ---
+# --- 3. COMUNICAÇÃO HTTP COM GOOGLE APPS SCRIPT & LEITURA DE ABAS ---
 def enviar_dados_apps_script(payload: dict) -> dict:
     try:
         session = get_session()
@@ -451,6 +461,100 @@ def carregar_dados_planilha():
         st.error(f"Erro ao buscar registros da planilha: {e}")
         return pd.DataFrame()
 
+def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
+    def _conv(val):
+        if pd.isna(val):
+            return 0.0
+        s = str(val).strip()
+        if s == "" or s.lower() in ["nan", "none"]:
+            return 0.0
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            s = s.replace(",", ".")
+        try:
+            return float(s)
+        except Exception:
+            return 0.0
+    return serie.apply(_conv)
+
+@st.cache_data(ttl=180, show_spinner=False)
+def carregar_estoque_cached():
+    """Carrega a aba de Estoque (gid=593487989) via API ou CSV direto."""
+    df_est = pd.DataFrame()
+    # 1. Tenta via Google Apps Script se implementado
+    try:
+        session = get_session()
+        r = session.get(f"{API_URL}?action=listar_estoque", allow_redirects=True, timeout=25)
+        if r.status_code == 200:
+            dados = r.json()
+            if isinstance(dados, list) and len(dados) > 0:
+                df_est = pd.DataFrame(dados)
+    except Exception:
+        pass
+
+    # 2. Fallback direto via export CSV do Google Sheets (gid=593487989)
+    if df_est.empty:
+        try:
+            df_est = pd.read_csv(URL_ESTOQUE_CSV, dtype=str)
+        except Exception:
+            return pd.DataFrame()
+
+    if df_est.empty:
+        return df_est
+
+    # Normalização flexível de nomes de colunas
+    mapa_cols = {}
+    for col in df_est.columns:
+        c = str(col).strip().lower()
+        if any(k in c for k in ["produto", "código", "codigo", "sku"]) and "produto" not in mapa_cols.values():
+            mapa_cols[col] = "produto"
+        elif any(k in c for k in ["descri", "nome", "item"]) and "descricao" not in mapa_cols.values():
+            mapa_cols[col] = "descricao"
+        elif any(k in c for k in ["grupo", "categoria", "familia", "família"]) and "grupo" not in mapa_cols.values():
+            mapa_cols[col] = "grupo"
+        elif any(k in c for k in ["estoque", "saldo", "fisico", "físico", "quant", "qtd"]) and "estoque_fisico" not in mapa_cols.values():
+            mapa_cols[col] = "estoque_fisico"
+
+    df_est = df_est.rename(columns=mapa_cols)
+
+    # Garante colunas mínimas caso os nomes venham diferentes
+    for col_req in ["produto", "descricao", "grupo", "estoque_fisico"]:
+        if col_req not in df_est.columns:
+            df_est[col_req] = "" if col_req != "estoque_fisico" else 0.0
+
+    df_est["produto"] = df_est["produto"].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+    df_est["descricao"] = df_est["descricao"].fillna("").astype(str).str.strip()
+    df_est["grupo"] = df_est["grupo"].fillna("GERAL").astype(str).str.strip()
+    df_est.loc[df_est["grupo"] == "", "grupo"] = "GERAL"
+    df_est["estoque_fisico"] = _normalizar_numero_br(df_est["estoque_fisico"])
+
+    # Remove linhas vazias ou cabeçalhos repetidos
+    df_est = df_est[~df_est["produto"].str.lower().isin(["", "nan", "none", "total", "subtotal", "produto", "codigo", "código"])].copy()
+    return df_est.reset_index(drop=True)
+
+@st.cache_data(ttl=180, show_spinner=False)
+def carregar_contagem_ciclica_cached():
+    """Carrega histórico de Contagem Cíclica (gid=326034891) via API ou CSV direto."""
+    df_cc = pd.DataFrame()
+    try:
+        session = get_session()
+        r = session.get(f"{API_URL}?action=listar_contagem_ciclica", allow_redirects=True, timeout=25)
+        if r.status_code == 200:
+            dados = r.json()
+            if isinstance(dados, list) and len(dados) > 0:
+                df_cc = pd.DataFrame(dados)
+    except Exception:
+        pass
+
+    if df_cc.empty:
+        try:
+            df_cc = pd.read_csv(URL_CONTAGEM_CICLICA_CSV, dtype=str)
+        except Exception:
+            return pd.DataFrame()
+
+    return df_cc
+
 @st.cache_data(ttl=300, show_spinner=False)
 def carregar_lista_conferentes():
     try:
@@ -489,6 +593,26 @@ def enviar_exclusao_remessa(remessa: str) -> dict:
     payload = {"action": "excluir_remessa", "remessa": str(remessa).strip()}
     res = enviar_dados_apps_script(payload)
     carregar_dados_planilha_cached.clear()
+    return res
+
+def enviar_contagem_ciclica(registro: dict) -> dict:
+    payload = {
+        "action": "registrar_contagem_ciclica",
+        "gid": GID_CONTAGEM_CICLICA,
+        "registro": registro
+    }
+    res = enviar_dados_apps_script(payload)
+    carregar_contagem_ciclica_cached.clear()
+    return res
+
+def enviar_importacao_estoque(linhas: list) -> dict:
+    payload = {
+        "action": "importar_estoque",
+        "gid": GID_ESTOQUE,
+        "linhas": linhas
+    }
+    res = enviar_dados_apps_script(payload)
+    carregar_estoque_cached.clear()
     return res
 
 def formatar_data_br(data_val):
@@ -549,7 +673,7 @@ def injetar_atalho_teclado_tab():
     </script>
     """, height=0, width=0)
 
-# --- 4. EXTRAÇÃO DO EXCEL ---
+# --- 4. EXTRAÇÃO DO EXCEL (REMESSA & ESTOQUE) ---
 def extrair_excel(uploaded_file):
     itens = []
     df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
@@ -626,6 +750,105 @@ def extrair_excel(uploaded_file):
 
     return itens
 
+def extrair_excel_estoque(uploaded_file):
+    """Extrai planilha Excel de estoque atualizado (Produto, Descrição, Grupo, Estoque Físico)."""
+    itens = []
+    df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+
+    linha_cabecalho = None
+    idx_prod, idx_desc, idx_grupo, idx_est = None, None, None, None
+
+    for r_idx in range(min(50, len(df_raw))):
+        linha = df_raw.iloc[r_idx]
+        texto_linha = " ".join([str(val).strip().lower() for val in linha.dropna()])
+        if any(t in texto_linha for t in ["produto", "código", "codigo", "sku"]):
+            linha_cabecalho = r_idx
+            for c_idx, val in enumerate(linha):
+                if pd.isna(val):
+                    continue
+                v = str(val).strip().lower()
+                if any(k in v for k in ["produto", "código", "codigo", "sku"]) and idx_prod is None:
+                    idx_prod = c_idx
+                elif any(k in v for k in ["descri", "nome", "especifica"]) and idx_desc is None:
+                    idx_desc = c_idx
+                elif any(k in v for k in ["grupo", "categoria", "familia", "família"]) and idx_grupo is None:
+                    idx_grupo = c_idx
+                elif any(k in v for k in ["estoque", "saldo", "fisico", "físico", "quant", "qtd"]) and idx_est is None:
+                    idx_est = c_idx
+            break
+
+    if linha_cabecalho is None:
+        return itens
+
+    if idx_prod is None:
+        idx_prod = 0
+    if idx_desc is None and len(df_raw.columns) > 1:
+        idx_desc = 1
+
+    for r_idx in range(linha_cabecalho + 1, len(df_raw)):
+        linha = df_raw.iloc[r_idx]
+        if linha.dropna().empty:
+            continue
+
+        cod = str(linha.iloc[idx_prod]).strip().replace(".0", "") if idx_prod < len(linha) and pd.notna(linha.iloc[idx_prod]) else ""
+        if not cod or cod.lower() in ["none", "nan", "total", "subtotal", "produto", "código", "codigo", ""]:
+            continue
+
+        desc = str(linha.iloc[idx_desc]).strip() if idx_desc is not None and idx_desc < len(linha) and pd.notna(linha.iloc[idx_desc]) else ""
+        grupo = str(linha.iloc[idx_grupo]).strip() if idx_grupo is not None and idx_grupo < len(linha) and pd.notna(linha.iloc[idx_grupo]) else "GERAL"
+
+        qtd_est = 0.0
+        if idx_est is not None and idx_est < len(linha) and pd.notna(linha.iloc[idx_est]):
+            s = str(linha.iloc[idx_est]).strip()
+            if "," in s and "." in s:
+                s = s.replace(".", "").replace(",", ".")
+            elif "," in s:
+                s = s.replace(",", ".")
+            try:
+                qtd_est = float(s)
+            except ValueError:
+                qtd_est = 0.0
+
+        itens.append({
+            "Produto": cod,
+            "Descricao": desc if desc.lower() not in ["none", "nan"] else "",
+            "Grupo": grupo if grupo.lower() not in ["none", "nan", ""] else "GERAL",
+            "Estoque_Fisico": qtd_est
+        })
+
+    return itens
+
+def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: datetime) -> pd.DataFrame:
+    """Distribui todo o estoque para contagem em 30 dias (segunda a sexta)."""
+    if df_estoque.empty:
+        return pd.DataFrame()
+
+    # Gera todos os dias úteis (segunda=0 até sexta=4) nos próximos 30 dias corridos
+    dias_uteis = []
+    for i in range(30):
+        d = data_inicio + timedelta(days=i)
+        if d.weekday() < 5:  # Segunda (0) a Sexta (4)
+            dias_uteis.append(d)
+
+    if not dias_uteis:
+        return pd.DataFrame()
+
+    # Ordena por Grupo e Produto para facilitar a contagem física por setor
+    df_ord = df_estoque.sort_values(by=["grupo", "produto"]).reset_index(drop=True)
+    n_dias = len(dias_uteis)
+    dias_semana_pt = {0: "Segunda", 1: "Terça", 2: "Quarta", 3: "Quinta", 4: "Sexta"}
+
+    datas_atribuidas = []
+    dias_semana_atrib = []
+    for idx in range(len(df_ord)):
+        dt_alvo = dias_uteis[idx % n_dias]
+        datas_atribuidas.append(dt_alvo.strftime("%d/%m/%Y"))
+        dias_semana_atrib.append(dias_semana_pt[dt_alvo.weekday()])
+
+    df_ord["Data Prevista"] = datas_atribuidas
+    df_ord["Dia da Semana"] = dias_semana_atrib
+    return df_ord
+
 # --- 5. NAVEGAÇÃO SUPERIOR ENVOLVIDA EM CONTAINER (TOP BAR SLIM) ---
 if "menu_selecionado" not in st.session_state:
     st.session_state.menu_selecionado = "Dashboard de Resumo"
@@ -635,6 +858,8 @@ opcoes_menu = [
     ("📥 Importar", "Importar Remessa"),
     ("🖨️ Folha Cega", "Folha de Impressão Cega"),
     ("🔍 Conferir", "Digitar Conferência Cega"),
+    ("🛒 Compras", "Gestão de Compras"),
+    ("🔁 Cíclica", "Contagem Cíclica"),
     ("👤 Conferentes", "Cadastrar Novo Conferente")
 ]
 
@@ -645,11 +870,14 @@ if img_b64:
 else:
     logo_html = '<div class="brand-logo-icon">📦</div>'
 
-# Proporção Compacta e Precisa
+# Proporção Compacta e Precisa com as 2 novas abas integradas
 with st.container(border=True):
     st.markdown('<div class="topbar-wrapper-marker" style="display:none;"></div>', unsafe_allow_html=True)
     
-    col_brand, c1, c2, c3, c4, c5, col_sync = st.columns([2.5, 1.05, 1.0, 1.15, 1.0, 1.15, 0.4], vertical_alignment="center")
+    col_brand, c1, c2, c3, c4, c5, c6, c7, col_sync = st.columns(
+        [2.0, 0.95, 0.85, 0.95, 0.85, 0.85, 0.85, 0.95, 0.35],
+        vertical_alignment="center"
+    )
 
     with col_brand:
         st.markdown(f"""
@@ -662,7 +890,7 @@ with st.container(border=True):
         </div>
         """, unsafe_allow_html=True)
 
-    nav_cols = [c1, c2, c3, c4, c5]
+    nav_cols = [c1, c2, c3, c4, c5, c6, c7]
     for idx, (label_icone, chave_menu) in enumerate(opcoes_menu):
         with nav_cols[idx]:
             is_active = (st.session_state.menu_selecionado == chave_menu)
@@ -679,6 +907,8 @@ with st.container(border=True):
         st.markdown('<div class="nav-btn-sync">', unsafe_allow_html=True)
         if st.button("🔄", key="btn_top_sync", help="Sincronizar dados com a planilha Google", use_container_width=True):
             carregar_dados_planilha_cached.clear()
+            carregar_estoque_cached.clear()
+            carregar_contagem_ciclica_cached.clear()
             carregar_lista_conferentes.clear()
             st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
@@ -928,6 +1158,68 @@ if menu == "Dashboard de Resumo":
                 )
             else:
                 st.success("🎉 Nenhuma divergência registrada no filtro atual!")
+
+        # ----------------- NOVA TABELA: QUANTIDADE TOTAL DE PRODUTOS CONFERIDOS NO MÊS -----------------
+        st.write("---")
+        st.markdown("##### 📦 Quantidade Total dos Produtos Conferidos no Mês")
+
+        col_tm1, col_tm2 = st.columns([2, 3])
+        with col_tm1:
+            opcoes_mes_tabela = (
+                df_conferidos_base[["ano_mes_sort", "mes_ano"]]
+                .drop_duplicates()
+                .sort_values("ano_mes_sort", ascending=False)["mes_ano"]
+                .tolist()
+            )
+            mes_padrao_tab = datetime.now().strftime("%m/%Y")
+            idx_tab_def = opcoes_mes_tabela.index(mes_padrao_tab) if mes_padrao_tab in opcoes_mes_tabela else 0
+            mes_selecionado_tab = st.selectbox(
+                "Selecione o Mês/Ano:",
+                opcoes_mes_tabela if opcoes_mes_tabela else [mes_padrao_tab],
+                index=idx_tab_def if opcoes_mes_tabela else 0,
+                key="sel_mes_tabela_produtos"
+            )
+
+        df_prod_mes = df_conferidos_base[df_conferidos_base["mes_ano"] == mes_selecionado_tab].copy()
+        if not df_prod_mes.empty:
+            df_tot_prod_mes = (
+                df_prod_mes.groupby(["produto", "descricao"], as_index=False)
+                .agg(
+                    Qtd_Total_Conferida=("conferencia", "sum"),
+                    Qtd_Esperada_Remessas=("quantidade", "sum"),
+                    Ocorrencias=("produto", "count")
+                )
+                .sort_values("Qtd_Total_Conferida", ascending=False)
+            )
+            with col_tm2:
+                total_un_mes = df_tot_prod_mes["Qtd_Total_Conferida"].sum()
+                st.markdown(f"""
+                <div class="metric-container" style="margin-bottom: 6px;">
+                    <div class="metric-card" style="border-top: 3px solid #1d4ed8;">
+                        <span>SKUs Conferidos ({mes_selecionado_tab})</span>
+                        <strong>{len(df_tot_prod_mes)}</strong>
+                    </div>
+                    <div class="metric-card" style="border-top: 3px solid #059669;">
+                        <span>Volume Total Conferido</span>
+                        <strong>{total_un_mes:,.2f}</strong>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            st.dataframe(
+                df_tot_prod_mes,
+                column_config={
+                    "produto": "Código",
+                    "descricao": "Descrição do Produto",
+                    "Qtd_Total_Conferida": st.column_config.NumberColumn("Qtd. Total Conferida", format="%.2f"),
+                    "Qtd_Esperada_Remessas": st.column_config.NumberColumn("Qtd. Remessa", format="%.2f"),
+                    "Ocorrencias": st.column_config.NumberColumn("Conferências no Mês", format="%d")
+                },
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info(f"Nenhum produto conferido encontrado para o mês {mes_selecionado_tab}.")
 
 # ==============================================================================
 # OPÇÃO: IMPORTAR REMESSA (Aba Conferencia) - COM BLOQUEIO DE DUPLICIDADE
@@ -1485,6 +1777,390 @@ elif menu == "Digitar Conferência Cega":
                                 else:
                                     mensagem_erro = res.get("message", "Falha na comunicação com a planilha")
                                     st.error(f"Erro ao salvar: {mensagem_erro}")
+
+# ==============================================================================
+# OPÇÃO: GESTÃO DE COMPRAS (CRUZAMENTO CONFERÊNCIA MÊS X ESTOQUE)
+# ==============================================================================
+elif menu == "Gestão de Compras":
+    st.markdown('<div class="main-title">🛒 Gestão de Compras & Inteligência de Estoque</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-title">Cruzamento dos produtos conferidos no mês com a posição de estoque atual para sugestão de compra, giro, cobertura, ruptura e estoque de segurança.</div>', unsafe_allow_html=True)
+
+    with st.spinner("Carregando conferências e estoque..."):
+        df_conf_raw = carregar_dados_planilha()
+        df_estoque = carregar_estoque_cached()
+
+    if df_estoque.empty:
+        st.warning("⚠️ Não foi possível carregar a aba de Estoque (gid=593487989). Verifique se a planilha está acessível ou importe o Excel na aba **Contagem Cíclica**.")
+    else:
+        # Preparação dos dados de conferência do mês
+        df_c = df_conf_raw.copy() if not df_conf_raw.empty else pd.DataFrame()
+        if not df_c.empty:
+            data_col = df_c["data_importacao"] if "data_importacao" in df_c.columns else pd.Series(index=df_c.index, dtype=str)
+            dt_parsed = pd.to_datetime(data_col, format="%d/%m/%Y", errors="coerce").fillna(
+                pd.to_datetime(data_col, errors="coerce", dayfirst=True)
+            )
+            df_c["dt_parsed"] = dt_parsed.fillna(pd.Timestamp.now().normalize())
+            df_c["mes_ano"] = df_c["dt_parsed"].dt.strftime("%m/%Y")
+            df_c["ano_mes_sort"] = df_c["dt_parsed"].dt.strftime("%Y-%m")
+            df_c["conferencia"] = pd.to_numeric(df_c.get("conferencia", None), errors="coerce")
+            df_c["divergencia"] = pd.to_numeric(df_c.get("divergencia", None), errors="coerce")
+            df_c = df_c[df_c["conferencia"].notna()].copy()
+
+        # Parâmetros de cálculo
+        col_p1, col_p2, col_p3, col_p4 = st.columns([1.4, 1.0, 1.0, 1.2])
+        with col_p1:
+            if not df_c.empty:
+                meses_disp = (
+                    df_c[["ano_mes_sort", "mes_ano"]]
+                    .drop_duplicates()
+                    .sort_values("ano_mes_sort", ascending=False)["mes_ano"]
+                    .tolist()
+                )
+            else:
+                meses_disp = [datetime.now().strftime("%m/%Y")]
+            mes_atual_str = datetime.now().strftime("%m/%Y")
+            idx_m = meses_disp.index(mes_atual_str) if mes_atual_str in meses_disp else 0
+            mes_compra = st.selectbox("Mês de Referência (Saída/Conferência):", meses_disp, index=idx_m)
+
+        with col_p2:
+            lead_time_dias = st.number_input("Lead Time (dias):", min_value=1, max_value=90, value=7, step=1)
+        with col_p3:
+            ciclo_compra_dias = st.number_input("Ciclo de Compra (dias):", min_value=1, max_value=90, value=30, step=1)
+        with col_p4:
+            fator_z = st.selectbox("Nível de Serviço (Fator Z):", [1.28, 1.65, 1.96, 2.33], index=1, help="1.28=90% | 1.65=95% | 1.96=97.5% | 2.33=99%")
+
+        # Filtragem do mês selecionado e cálculo de consumo / variação diária
+        if not df_c.empty:
+            df_c_mes = df_c[df_c["mes_ano"] == mes_compra].copy()
+            # Agrupa consumo diário para calcular desvio padrão da demanda
+            df_diario = df_c_mes.groupby(["produto", "dt_parsed"], as_index=False)["conferencia"].sum()
+            df_std = df_diario.groupby("produto")["conferencia"].std().fillna(0.0).reset_index()
+            df_std.columns = ["produto", "desvio_diario"]
+
+            df_consumo = df_c_mes.groupby("produto", as_index=False).agg(
+                consumo_mes=("conferencia", "sum"),
+                ocorrencias_conf=("produto", "count"),
+                rupturas_div=("divergencia", lambda s: (s < 0).sum())
+            )
+            df_consumo = df_consumo.merge(df_std, on="produto", how="left")
+            df_consumo["desvio_diario"] = df_consumo["desvio_diario"].fillna(0.0)
+        else:
+            df_consumo = pd.DataFrame(columns=["produto", "consumo_mes", "ocorrencias_conf", "rupturas_div", "desvio_diario"])
+
+        # Cruzamento Estoque x Conferência
+        df_base = df_estoque.merge(df_consumo, on="produto", how="left")
+        for col_z in ["consumo_mes", "ocorrencias_conf", "rupturas_div", "desvio_diario"]:
+            df_base[col_z] = df_base[col_z].fillna(0.0)
+
+        dias_base_mes = 30.0
+        df_base["consumo_diario"] = df_base["consumo_mes"] / dias_base_mes
+
+        # Cálculos dos Indicadores
+        df_base["estoque_seguranca"] = (fator_z * df_base["desvio_diario"] * math.sqrt(lead_time_dias)).apply(lambda x: math.ceil(x) if x > 0 else 0)
+        df_base["ponto_pedido"] = ((df_base["consumo_diario"] * lead_time_dias) + df_base["estoque_seguranca"]).apply(lambda x: math.ceil(x) if x > 0 else 0)
+
+        df_base["cobertura_dias"] = np.where(
+            df_base["consumo_diario"] > 0,
+            (df_base["estoque_fisico"] / df_base["consumo_diario"]).round(1),
+            np.nan
+        )
+        df_base["giro_estoque"] = np.where(
+            df_base["estoque_fisico"] > 0,
+            (df_base["consumo_mes"] / df_base["estoque_fisico"]).round(2),
+            np.where(df_base["consumo_mes"] > 0, 99.9, 0.0)
+        )
+        df_base["taxa_ruptura_pct"] = np.where(
+            df_base["ocorrencias_conf"] > 0,
+            ((df_base["rupturas_div"] / df_base["ocorrencias_conf"]) * 100).round(1),
+            0.0
+        )
+
+        # Sugestão de Compra = (Demanda no Ciclo + Ponto de Pedido) - Estoque Atual
+        demanda_ciclo = df_base["consumo_diario"] * ciclo_compra_dias
+        necessidade = (demanda_ciclo + df_base["ponto_pedido"]) - df_base["estoque_fisico"]
+        df_base["sugestao_compra"] = necessidade.apply(lambda x: math.ceil(x) if x > 0 else 0)
+
+        def classificar_status_estoque(row):
+            est = row["estoque_fisico"]
+            pp = row["ponto_pedido"]
+            cons = row["consumo_mes"]
+            es = row["estoque_seguranca"]
+            if est <= 0 and cons > 0:
+                return "🔴 RUPTURA"
+            elif est <= es and cons > 0:
+                return "🔴 CRÍTICO"
+            elif est <= pp and cons > 0:
+                return "🟡 ATENÇÃO (REPOR)"
+            elif cons == 0 and est > 0:
+                return "⚪ LENTO / IMOBILIZADO"
+            else:
+                return "🟢 SAUDÁVEL"
+
+        df_base["Status"] = df_base.apply(classificar_status_estoque, axis=1)
+
+        # KPIs Gerais de Compras
+        qtd_criticos = len(df_base[df_base["Status"].str.contains("RUPTURA|CRÍTICO")])
+        qtd_atencao = len(df_base[df_base["Status"].str.contains("ATENÇÃO")])
+        itens_zerados = len(df_base[df_base["estoque_fisico"] <= 0])
+        taxa_ruptura_geral = (itens_zerados / len(df_base) * 100) if len(df_base) > 0 else 0.0
+        giro_medio = df_base[df_base["consumo_mes"] > 0]["giro_estoque"].replace(99.9, np.nan).mean()
+        giro_medio = 0.0 if pd.isna(giro_medio) else giro_medio
+        cob_media = df_base["cobertura_dias"].replace([np.inf, -np.inf], np.nan).mean()
+        cob_media = 0.0 if pd.isna(cob_media) else cob_media
+
+        st.markdown(f"""
+        <div class="metric-container">
+            <div class="metric-card" style="border-top: 3px solid #dc2626;">
+                <span>Críticos / Ruptura</span>
+                <strong style="color: #dc2626;">{qtd_criticos} SKUs</strong>
+            </div>
+            <div class="metric-card" style="border-top: 3px solid #d97706;">
+                <span>Atenção (Ponto Pedido)</span>
+                <strong style="color: #d97706;">{qtd_atencao} SKUs</strong>
+            </div>
+            <div class="metric-card" style="border-top: 3px solid #1d4ed8;">
+                <span>Giro Médio (Período)</span>
+                <strong>{giro_medio:.2f}x</strong>
+            </div>
+            <div class="metric-card" style="border-top: 3px solid #059669;">
+                <span>Cobertura Média</span>
+                <strong>{cob_media:.1f} dias</strong>
+            </div>
+            <div class="metric-card" style="border-top: 3px solid #7c3aed;">
+                <span>Taxa de Ruptura (Zerados)</span>
+                <strong>{taxa_ruptura_geral:.1f}%</strong>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        # Filtros da tabela de compras
+        col_fc1, col_fc2 = st.columns([2, 2])
+        with col_fc1:
+            grupos_est = ["TODOS"] + sorted(df_base["grupo"].unique().tolist())
+            filtro_grupo_c = st.selectbox("Filtrar por Grupo:", grupos_est, key="filtro_grupo_compra")
+        with col_fc2:
+            status_opcoes = ["TODOS", "APENAS CRÍTICOS / RUPTURA / ATENÇÃO", "COM SUGESTÃO DE COMPRA", "LENTO / IMOBILIZADO"]
+            filtro_status_c = st.selectbox("Filtrar por Situação:", status_opcoes, key="filtro_status_compra")
+
+        df_exibir = df_base.copy()
+        if filtro_grupo_c != "TODOS":
+            df_exibir = df_exibir[df_exibir["grupo"] == filtro_grupo_c]
+        if filtro_status_c == "APENAS CRÍTICOS / RUPTURA / ATENÇÃO":
+            df_exibir = df_exibir[df_exibir["Status"].str.contains("RUPTURA|CRÍTICO|ATENÇÃO")]
+        elif filtro_status_c == "COM SUGESTÃO DE COMPRA":
+            df_exibir = df_exibir[df_exibir["sugestao_compra"] > 0]
+        elif filtro_status_c == "LENTO / IMOBILIZADO":
+            df_exibir = df_exibir[df_exibir["Status"].str.contains("LENTO")]
+
+        df_exibir = df_exibir.sort_values(by=["sugestao_compra", "consumo_mes"], ascending=[False, False])
+
+        colunas_compras = [
+            "Status", "produto", "descricao", "grupo", "estoque_fisico",
+            "consumo_mes", "consumo_diario", "giro_estoque", "cobertura_dias",
+            "taxa_ruptura_pct", "estoque_seguranca", "ponto_pedido", "sugestao_compra"
+        ]
+
+        st.dataframe(
+            df_exibir[colunas_compras],
+            column_config={
+                "Status": "Status",
+                "produto": "Código",
+                "descricao": "Descrição",
+                "grupo": "Grupo",
+                "estoque_fisico": st.column_config.NumberColumn("Estoque Atual", format="%.2f"),
+                "consumo_mes": st.column_config.NumberColumn("Consumo Mês", format="%.2f"),
+                "consumo_diario": st.column_config.NumberColumn("Média/Dia", format="%.2f"),
+                "giro_estoque": st.column_config.NumberColumn("Giro", format="%.2fx"),
+                "cobertura_dias": st.column_config.NumberColumn("Cobertura (dias)", format="%.1f"),
+                "taxa_ruptura_pct": st.column_config.NumberColumn("Ruptura (%)", format="%.1f%%"),
+                "estoque_seguranca": st.column_config.NumberColumn("Est. Segurança", format="%d"),
+                "ponto_pedido": st.column_config.NumberColumn("Ponto Pedido", format="%d"),
+                "sugestao_compra": st.column_config.NumberColumn("Sugestão Compra", format="%d"),
+            },
+            hide_index=True,
+            use_container_width=True
+        )
+
+        csv_compras = df_exibir[colunas_compras].to_csv(index=False, sep=";").encode("utf-8-sig")
+        st.download_button(
+            label="📥 Exportar Sugestão de Compras (CSV)",
+            data=csv_compras,
+            file_name=f"sugestao_compras_{mes_compra.replace('/', '_')}.csv",
+            mime="text/csv"
+        )
+
+# ==============================================================================
+# OPÇÃO: CONTAGEM CÍCLICA (CRONOGRAMA 30 DIAS + LANÇAMENTO + IMPORTAR ESTOQUE)
+# ==============================================================================
+elif menu == "Contagem Cíclica":
+    st.markdown('<div class="main-title">🔁 Contagem Cíclica & Atualização de Estoque</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-title">Planejamento diário (segunda a sexta em 30 dias), lançamento de contagens e importação do estoque atualizado.</div>', unsafe_allow_html=True)
+
+    tab_cronograma, tab_lancar, tab_importar_est = st.tabs([
+        "📅 Sugestão de Contagem Diária (30 dias)",
+        "📝 Lançar Contagem Cíclica",
+        "📤 Importar Estoque Atualizado (Excel)"
+    ])
+
+    df_estoque = carregar_estoque_cached()
+
+    # ----------------- SUB-ABA 1: SUGESTÃO DIÁRIA -----------------
+    with tab_cronograma:
+        if df_estoque.empty:
+            st.warning("⚠️ Nenhum produto encontrado na aba de Estoque (gid=593487989). Utilize a aba 'Importar Estoque Atualizado' ao lado.")
+        else:
+            col_d1, col_d2 = st.columns([1.5, 2.5])
+            with col_d1:
+                data_inicio_ciclo = st.date_input("Data de Início do Ciclo (30 dias):", value=datetime.now().date(), key="dt_ini_ciclo")
+            
+            df_cronograma = gerar_cronograma_ciclico_30_dias(df_estoque, datetime.combine(data_inicio_ciclo, datetime.min.time()))
+
+            if not df_cronograma.empty:
+                dias_unicos_ciclo = df_cronograma["Data Prevista"].unique().tolist()
+                hoje_str = datetime.now().strftime("%d/%m/%Y")
+                idx_dia_hoje = dias_unicos_ciclo.index(hoje_str) if hoje_str in dias_unicos_ciclo else 0
+
+                with col_d2:
+                    dia_filtro_ciclo = st.selectbox(
+                        "Visualizar Dia:",
+                        ["TODOS OS DIAS (CICLO COMPLETO)"] + dias_unicos_ciclo,
+                        index=idx_dia_hoje + 1 if hoje_str in dias_unicos_ciclo else 0
+                    )
+
+                st.markdown(f"""
+                <div class="metric-container">
+                    <div class="metric-card" style="border-top: 3px solid #1d4ed8;">
+                        <span>Total de Produtos</span>
+                        <strong>{len(df_cronograma)}</strong>
+                    </div>
+                    <div class="metric-card" style="border-top: 3px solid #059669;">
+                        <span>Dias Úteis (Seg-Sex)</span>
+                        <strong>{len(dias_unicos_ciclo)} dias</strong>
+                    </div>
+                    <div class="metric-card" style="border-top: 3px solid #64748b;">
+                        <span>Média Diária</span>
+                        <strong>{math.ceil(len(df_cronograma) / max(1, len(dias_unicos_ciclo)))} itens/dia</strong>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+                df_ciclo_show = df_cronograma if dia_filtro_ciclo == "TODOS OS DIAS (CICLO COMPLETO)" else df_cronograma[df_cronograma["Data Prevista"] == dia_filtro_ciclo]
+
+                st.dataframe(
+                    df_ciclo_show[["Data Prevista", "Dia da Semana", "produto", "descricao", "grupo", "estoque_fisico"]],
+                    column_config={
+                        "Data Prevista": "Data",
+                        "Dia da Semana": "Dia",
+                        "produto": "Produto",
+                        "descricao": "Descrição",
+                        "grupo": "Grupo",
+                        "estoque_fisico": st.column_config.NumberColumn("Estoque Físico", format="%.2f")
+                    },
+                    hide_index=True,
+                    use_container_width=True
+                )
+
+    # ----------------- SUB-ABA 2: FORMULÁRIO DE LANÇAMENTO -----------------
+    with tab_lancar:
+        st.markdown("##### 📝 Registrar Contagem Cíclica")
+        if df_estoque.empty:
+            st.warning("⚠️ Lista de produtos em estoque indisponível. Importe a planilha de estoque primeiro.")
+        else:
+            lista_conferentes = carregar_lista_conferentes()
+            opcoes_produtos = (df_estoque["produto"] + " - " + df_estoque["descricao"]).tolist()
+            mapa_estoque = df_estoque.set_index("produto").to_dict(orient="index")
+
+            col_f1, col_f2, col_f3 = st.columns(3)
+            with col_f1:
+                cc_data = st.date_input("Data da Contagem *", value=datetime.now().date(), key="cc_data")
+            with col_f2:
+                if lista_conferentes:
+                    cc_conferente = st.selectbox("Conferente *", ["-- Selecione --"] + lista_conferentes, key="cc_conferente")
+                else:
+                    cc_conferente = st.text_input("Conferente *", placeholder="Nome do conferente", key="cc_conferente_txt")
+            with col_f3:
+                cc_prod_sel = st.selectbox("Produto *", [""] + opcoes_produtos, key="cc_prod_sel")
+
+            cod_prod_sel = cc_prod_sel.split(" - ")[0].strip() if cc_prod_sel else ""
+            info_prod = mapa_estoque.get(cod_prod_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
+
+            col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
+            with col_v1:
+                st.text_input("Descrição (vinculado ao Produto):", value=info_prod["descricao"], disabled=True, key="cc_desc_view")
+            with col_v2:
+                st.text_input("Grupo (vinculado ao Produto):", value=info_prod["grupo"], disabled=True, key="cc_grupo_view")
+            with col_v3:
+                estoque_fisico_val = float(info_prod["estoque_fisico"])
+                st.number_input("Estoque Físico:", value=estoque_fisico_val, disabled=True, format="%.2f", key="cc_est_view")
+
+            col_c1, col_c2, col_c3 = st.columns(3)
+            with col_c1:
+                cc_contagem = st.number_input("Contagem *", min_value=0.0, value=0.0, step=1.0, format="%.2f", key="cc_contagem")
+            with col_c2:
+                cc_diferenca = float(cc_contagem) - estoque_fisico_val
+                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key="cc_dif_view")
+            with col_c3:
+                cc_acerto = st.selectbox("Feito Acerto? *", ["Não", "Sim"], key="cc_acerto")
+
+            if st.button("💾 Gravar Contagem Cíclica", type="primary", key="btn_gravar_cc"):
+                conf_final = "" if cc_conferente == "-- Selecione --" else str(cc_conferente).strip().upper()
+                if not cod_prod_sel:
+                    st.error("Selecione um produto para gravar a contagem.")
+                elif not conf_final:
+                    st.error("Informe/selecione o conferente.")
+                else:
+                    registro_cc = {
+                        "data_contagem": cc_data.strftime("%d/%m/%Y"),
+                        "conferente": conf_final,
+                        "produto": cod_prod_sel,
+                        "descricao": info_prod["descricao"],
+                        "grupo": info_prod["grupo"],
+                        "estoque_fisico": estoque_fisico_val,
+                        "contagem": float(cc_contagem),
+                        "diferenca": cc_diferenca,
+                        "feito_acerto": cc_acerto
+                    }
+                    with st.spinner("Gravando contagem cíclica..."):
+                        res_cc = enviar_contagem_ciclica(registro_cc)
+                        if res_cc.get("status") == "success":
+                            st.success(f"✅ Contagem do produto **{cod_prod_sel}** gravada com sucesso! Diferença: **{cc_diferenca:.2f}**.")
+                        else:
+                            st.error(f"Erro ao gravar na aba (gid={GID_CONTAGEM_CICLICA}): {res_cc.get('message', 'Verifique se a ação registrar_contagem_ciclica está implementada no Apps Script.')}")
+
+        st.write("---")
+        st.markdown("##### 📋 Histórico de Contagens Cíclicas")
+        df_hist_cc = carregar_contagem_ciclica_cached()
+        if not df_hist_cc.empty:
+            st.dataframe(df_hist_cc, hide_index=True, use_container_width=True)
+        else:
+            st.info("Nenhum lançamento encontrado na aba de Contagem Cíclica até o momento.")
+
+    # ----------------- SUB-ABA 3: IMPORTAR ESTOQUE EXCEL -----------------
+    with tab_importar_est:
+        st.markdown("##### 📤 Importar Planilha Excel de Estoque Atualizado")
+        st.markdown(f'<div class="sub-title">Os dados serão enviados para a aba de Estoque (<strong>gid={GID_ESTOQUE}</strong>). O cabeçalho deve conter Produto/Código, Descrição, Grupo e Estoque/Quantidade.</div>', unsafe_allow_html=True)
+
+        arquivo_est = st.file_uploader("Selecione o arquivo Excel de Estoque Atualizado", type=["xlsx", "xls"], key="uploader_estoque")
+        if arquivo_est is not None:
+            itens_est = extrair_excel_estoque(arquivo_est)
+            if not itens_est:
+                st.warning("Nenhum produto válido encontrado. Verifique se o Excel possui colunas como 'Produto', 'Descrição', 'Grupo' e 'Estoque'.")
+            else:
+                st.info(f"🔎 **{len(itens_est)} produto(s)** identificados no arquivo. Confira a prévia abaixo:")
+                df_prev_est = pd.DataFrame(itens_est)
+                st.dataframe(df_prev_est.head(50), hide_index=True, use_container_width=True)
+
+                if st.button("🚀 Atualizar Aba de Estoque", type="primary", key="btn_atualizar_est"):
+                    linhas_est = [
+                        [i["Produto"], i["Descricao"], i["Grupo"], float(i["Estoque_Fisico"])]
+                        for i in itens_est
+                    ]
+                    with st.spinner("Enviando estoque atualizado para a planilha..."):
+                        res_est = enviar_importacao_estoque(linhas_est)
+                        if res_est.get("status") == "success":
+                            st.success(f"✅ Estoque atualizado com sucesso! **{len(linhas_est)}** itens enviados para a aba `gid={GID_ESTOQUE}`.")
+                        else:
+                            st.error(f"Erro ao atualizar estoque: {res_est.get('message', 'Verifique se a ação importar_estoque está implementada no Apps Script.')}")
 
 # ==============================================================================
 # OPÇÃO: CADASTRAR NOVO CONFERENTE (Aba Local-Estoque - Coluna D)
