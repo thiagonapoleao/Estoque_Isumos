@@ -400,6 +400,11 @@ def get_session():
     session.mount("http://", adapter)
     return session
 
+def _chave_produto(val) -> str:
+    s = "" if val is None else str(val).replace("\xa0", "").strip()
+    s = re.sub(r"\.0$", "", s)
+    return s.upper()
+
 # --- 3. COMUNICAÇÃO HTTP COM GOOGLE APPS SCRIPT & LEITURA DE ABAS ---
 def enviar_dados_apps_script(payload: dict) -> dict:
     try:
@@ -590,7 +595,7 @@ def extrair_codigos_contados_no_ciclo(df_hist_cc: pd.DataFrame, data_inicio: dat
         return set()
 
     df_tmp = df_hist_cc.copy()
-    df_tmp["_prod_limpo"] = df_tmp[col_prod].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+    df_tmp["_prod_limpo"] = df_tmp[col_prod].apply(_chave_produto)
 
     if col_data is not None:
         dt_s = pd.to_datetime(df_tmp[col_data], format="%d/%m/%Y", errors="coerce").fillna(
@@ -879,7 +884,7 @@ def gerar_cronograma_ciclico_3_meses(df_estoque: pd.DataFrame, data_inicio: date
 
     df_ord = df_estoque.drop_duplicates(subset=["produto"], keep="last").copy()
     df_ord["Status Contagem"] = df_ord["produto"].apply(
-        lambda p: "✅ Contado" if p in codigos_contados else "⏳ Pendente"
+        lambda p: "✅ Contado" if _chave_produto(p) in codigos_contados else "⏳ Pendente"
     )
 
     hoje = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -2255,7 +2260,15 @@ elif menu == "Contagem Cíclica":
             )
             lista_conferentes = carregar_lista_conferentes()
             codigos_produtos = df_est_unico["produto"].tolist()
-            mapa_estoque = df_est_unico.set_index("produto").to_dict(orient="index")
+
+            mapa_estoque = {}
+            for _, r_est in df_est_unico.iterrows():
+                k = _chave_produto(r_est["produto"])
+                mapa_estoque[k] = {
+                    "descricao": str(r_est["descricao"]).strip(),
+                    "grupo": str(r_est["grupo"]).strip(),
+                    "estoque_fisico": float(_normalizar_numero_br(pd.Series([r_est["estoque_fisico"]])).iloc[0]),
+                }
 
             col_f1, col_f2, col_f3 = st.columns(3)
             with col_f1:
@@ -2268,23 +2281,36 @@ elif menu == "Contagem Cíclica":
             with col_f3:
                 cod_prod_sel = st.selectbox("Produto *", [""] + codigos_produtos, key="cc_prod_sel")
 
-            info_prod = mapa_estoque.get(cod_prod_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
-            estoque_fisico_val = float(info_prod["estoque_fisico"]) if info_prod["estoque_fisico"] is not None else 0.0
+            chave_sel = _chave_produto(cod_prod_sel)
+            info_prod = mapa_estoque.get(chave_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
+            estoque_fisico_val = float(info_prod["estoque_fisico"])
 
             col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
             with col_v1:
-                st.text_input("Descrição", value=str(info_prod["descricao"]), disabled=True, key=f"cc_desc_view_{cod_prod_sel}")
+                st.markdown(
+                    f'<div class="metric-card"><span>Descrição</span><strong>{info_prod["descricao"] or "-"}</strong></div>',
+                    unsafe_allow_html=True,
+                )
             with col_v2:
-                st.text_input("Grupo", value=str(info_prod["grupo"]), disabled=True, key=f"cc_grupo_view_{cod_prod_sel}")
+                st.markdown(
+                    f'<div class="metric-card"><span>Grupo</span><strong>{info_prod["grupo"] or "-"}</strong></div>',
+                    unsafe_allow_html=True,
+                )
             with col_v3:
-                st.number_input("Estoque Físico", value=float(estoque_fisico_val), disabled=True, format="%.2f", key=f"cc_est_view_{cod_prod_sel}_{estoque_fisico_val}")
+                st.markdown(
+                    f'<div class="metric-card"><span>Estoque Físico</span><strong>{estoque_fisico_val:,.2f}</strong></div>',
+                    unsafe_allow_html=True,
+                )
 
             col_c1, col_c2, col_c3 = st.columns(3)
             with col_c1:
                 cc_contagem = st.number_input("Contagem *", min_value=0.0, value=0.0, step=1.0, format="%.2f", key="cc_contagem")
             with col_c2:
                 cc_diferenca = float(cc_contagem) - estoque_fisico_val
-                st.number_input("Diferença (Contagem - Estoque):", value=cc_diferenca, disabled=True, format="%.2f", key=f"cc_dif_view_{cod_prod_sel}_{cc_contagem}_{estoque_fisico_val}")
+                st.markdown(
+                    f'<div class="metric-card"><span>Diferença (Contagem - Estoque)</span><strong>{cc_diferenca:,.2f}</strong></div>',
+                    unsafe_allow_html=True,
+                )
             with col_c3:
                 cc_acerto = st.selectbox("Feito Acerto? *", ["Não", "Sim"], key="cc_acerto")
 
