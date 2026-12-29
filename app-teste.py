@@ -480,9 +480,8 @@ def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
 
 @st.cache_data(ttl=180, show_spinner=False)
 def carregar_estoque_cached():
-    """Carrega a aba de Estoque (gid=593487989) via API ou CSV direto."""
+    """Carrega a aba de Estoque (gid=593487989) via API ou CSV direto, deduplicada por produto."""
     df_est = pd.DataFrame()
-    # 1. Tenta via Google Apps Script se implementado
     try:
         session = get_session()
         r = session.get(f"{API_URL}?action=listar_estoque", allow_redirects=True, timeout=25)
@@ -493,7 +492,6 @@ def carregar_estoque_cached():
     except Exception:
         pass
 
-    # 2. Fallback direto via export CSV do Google Sheets (gid=593487989)
     if df_est.empty:
         try:
             df_est = pd.read_csv(URL_ESTOQUE_CSV, dtype=str)
@@ -503,7 +501,6 @@ def carregar_estoque_cached():
     if df_est.empty:
         return df_est
 
-    # Normalização flexível de nomes de colunas
     mapa_cols = {}
     for col in df_est.columns:
         c = str(col).strip().lower()
@@ -518,7 +515,6 @@ def carregar_estoque_cached():
 
     df_est = df_est.rename(columns=mapa_cols)
 
-    # Garante colunas mínimas caso os nomes venham diferentes
     for col_req in ["produto", "descricao", "grupo", "estoque_fisico"]:
         if col_req not in df_est.columns:
             df_est[col_req] = "" if col_req != "estoque_fisico" else 0.0
@@ -529,8 +525,22 @@ def carregar_estoque_cached():
     df_est.loc[df_est["grupo"] == "", "grupo"] = "GERAL"
     df_est["estoque_fisico"] = _normalizar_numero_br(df_est["estoque_fisico"])
 
-    # Remove linhas vazias ou cabeçalhos repetidos
-    df_est = df_est[~df_est["produto"].str.lower().isin(["", "nan", "none", "total", "subtotal", "produto", "codigo", "código"])].copy()
+    df_est = df_est[
+        ~df_est["produto"].str.lower().isin(["", "nan", "none", "total", "subtotal", "produto", "codigo", "código"])
+    ].copy()
+
+    if df_est.empty:
+        return df_est
+
+    # Consolida SKUs duplicados para evitar duplicidade na sugestão e ValueError em set_index().to_dict()
+    df_est = (
+        df_est.groupby("produto", as_index=False)
+        .agg(
+            descricao=("descricao", lambda s: next((x for x in reversed(s.tolist()) if str(x).strip()), "")),
+            grupo=("grupo", lambda s: next((x for x in reversed(s.tolist()) if str(x).strip()), "GERAL")),
+            estoque_fisico=("estoque_fisico", "sum"),
+        )
+    )
     return df_est.reset_index(drop=True)
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -823,17 +833,17 @@ def gerar_cronograma_ciclico_30_dias(df_estoque: pd.DataFrame, data_inicio: date
     if df_estoque.empty:
         return pd.DataFrame()
 
-    # Gera todos os dias úteis (segunda=0 até sexta=4) nos próximos 30 dias corridos
+    df_estoque = df_estoque.drop_duplicates(subset=["produto"], keep="last").copy()
+
     dias_uteis = []
     for i in range(30):
         d = data_inicio + timedelta(days=i)
-        if d.weekday() < 5:  # Segunda (0) a Sexta (4)
+        if d.weekday() < 5:
             dias_uteis.append(d)
 
     if not dias_uteis:
         return pd.DataFrame()
 
-    # Ordena por Grupo e Produto para facilitar a contagem física por setor
     df_ord = df_estoque.sort_values(by=["grupo", "produto"]).reset_index(drop=True)
     n_dias = len(dias_uteis)
     dias_semana_pt = {0: "Segunda", 1: "Terça", 2: "Quarta", 3: "Quinta", 4: "Sexta"}
@@ -863,14 +873,12 @@ opcoes_menu = [
     ("👤 Conferentes", "Cadastrar Novo Conferente")
 ]
 
-# Preparação do logotipo em Base64
 img_b64 = carregar_imagem_base64("Logotipo.png")
 if img_b64:
     logo_html = f'<img src="data:image/png;base64,{img_b64}" class="brand-logo-img" alt="Logo">'
 else:
     logo_html = '<div class="brand-logo-icon">📦</div>'
 
-# Proporção Compacta e Precisa com as 2 novas abas integradas
 with st.container(border=True):
     st.markdown('<div class="topbar-wrapper-marker" style="display:none;"></div>', unsafe_allow_html=True)
     
@@ -933,9 +941,9 @@ if menu == "Dashboard de Resumo":
         data_col = df["data_importacao"] if "data_importacao" in df.columns else pd.Series(index=df.index, dtype=str)
         dt_parsed = pd.to_datetime(data_col, format="%d/%m/%Y", errors="coerce")
         dt_parsed = dt_parsed.fillna(pd.to_datetime(data_col, errors="coerce", dayfirst=True))
+        dt_parsed = pd.to_datetime(dt_parsed, errors="coerce").fillna(pd.Timestamp.now().normalize())
         
         df["dt_parsed"] = pd.to_datetime(dt_parsed, errors="coerce")
-        df["dt_parsed"] = df["dt_parsed"].fillna(pd.Timestamp.now().normalize())
 
         df["ano"] = df["dt_parsed"].dt.year.astype(str)
         df["mes_num"] = df["dt_parsed"].dt.month
@@ -999,7 +1007,6 @@ if menu == "Dashboard de Resumo":
 
         col_g1, col_g2 = st.columns(2)
 
-        # ----------------- GRÁFICO 1: EVOLUÇÃO MENSAL COM FILTRO DE ANO -----------------
         with col_g1:
             st.markdown("##### 📅 Conferências Realizadas por Mês")
             
@@ -1052,7 +1059,6 @@ if menu == "Dashboard de Resumo":
             else:
                 st.info("Sem dados suficientes para a evolução mensal no filtro selecionado.")
 
-        # ----------------- GRÁFICO 2: VOLUME POR DIA COM FILTRO DE MÊS/ANO -----------------
         with col_g2:
             st.markdown("##### 📊 Volume de Conferência por Dia")
             
@@ -1159,7 +1165,7 @@ if menu == "Dashboard de Resumo":
             else:
                 st.success("🎉 Nenhuma divergência registrada no filtro atual!")
 
-        # ----------------- NOVA TABELA: QUANTIDADE TOTAL DE PRODUTOS CONFERIDOS NO MÊS -----------------
+        # ----------------- TABELA: QUANTIDADE TOTAL DE PRODUTOS CONFERIDOS NO MÊS -----------------
         st.write("---")
         st.markdown("##### 📦 Quantidade Total dos Produtos Conferidos no Mês")
 
@@ -1242,7 +1248,6 @@ elif menu == "Importar Remessa":
             remessa_limpa = str(num_remessa).strip()
             nome_local = str(nome_local_input).strip().upper()
 
-            # --- VALIDAÇÃO CONTRA DUPLICIDADE DE REMESSA ---
             with st.spinner("Verificando se a remessa já existe na base..."):
                 df_existente = carregar_dados_planilha()
                 remessas_cadastradas = []
@@ -1266,16 +1271,16 @@ elif menu == "Importar Remessa":
                     linhas_para_sheets = []
                     for item in itens:
                         linhas_para_sheets.append([
-                            remessa_limpa,                  # A: Remessa
-                            nome_local,                     # B: Estoque
-                            data_importacao,                # C: Horario / Data
-                            str(item["Produto"]).strip(),   # D: Codigo
-                            str(item["Descricao"]).strip(), # E: Descrição
-                            float(item["Quantidade"]),      # F: Quantidade
-                            "",                             # G: Conferencia
-                            "",                             # H: Divergencia
-                            "",                             # I: Conferente
-                            ""                              # J: Justificativa para Divergencia
+                            remessa_limpa,
+                            nome_local,
+                            data_importacao,
+                            str(item["Produto"]).strip(),
+                            str(item["Descricao"]).strip(),
+                            float(item["Quantidade"]),
+                            "",
+                            "",
+                            "",
+                            ""
                         ])
 
                     with st.spinner("Gravando linhas na aba Conferencia..."):
@@ -1464,7 +1469,6 @@ elif menu == "Digitar Conferência Cega":
             if str(r).strip() not in ["", "nan", "None"]
         ]
 
-        # Estado para controlar o modal de confirmação de exclusão
         if "mostrar_confirmacao_excluir" not in st.session_state:
             st.session_state.mostrar_confirmacao_excluir = False
 
@@ -1484,7 +1488,6 @@ elif menu == "Digitar Conferência Cega":
                     st.session_state.mostrar_confirmacao_excluir = not st.session_state.mostrar_confirmacao_excluir
                 st.markdown('</div>', unsafe_allow_html=True)
 
-        # PAINEL DE CONFIRMAÇÃO DE EXCLUSÃO DA REMESSA
         if remessa_pesquisa and st.session_state.mostrar_confirmacao_excluir:
             remessa_alvo_del = str(remessa_pesquisa).strip()
             total_linhas_del = len(df[df["remessa"].astype(str).str.strip() == remessa_alvo_del])
@@ -1732,7 +1735,6 @@ elif menu == "Digitar Conferência Cega":
                                     
                                     df_resultado = pd.DataFrame(resultados_exibicao)
                                     
-                                    # Formatação de Contraste no Styler
                                     def colorir_status(val):
                                         if "Divergente" in str(val):
                                             return "background-color: #fef2f2; color: #991b1b; font-weight: 700; border: 1px solid #fecaca;"
@@ -1792,21 +1794,20 @@ elif menu == "Gestão de Compras":
     if df_estoque.empty:
         st.warning("⚠️ Não foi possível carregar a aba de Estoque (gid=593487989). Verifique se a planilha está acessível ou importe o Excel na aba **Contagem Cíclica**.")
     else:
-        # Preparação dos dados de conferência do mês
         df_c = df_conf_raw.copy() if not df_conf_raw.empty else pd.DataFrame()
         if not df_c.empty:
-            data_col = df_c["data_importacao"] if "data_importacao" in df_c.columns else pd.Series(index=df_c.index, dtype=str)
-            dt_parsed = pd.to_datetime(data_col, format="%d/%m/%Y", errors="coerce").fillna(
-                pd.to_datetime(data_col, errors="coerce", dayfirst=True)
-            )
-            df_c["dt_parsed"] = dt_parsed.fillna(pd.Timestamp.now().normalize())
+            data_col = df_c["data_importacao"] if "data_importacao" in df_c.columns else pd.Series("", index=df_c.index, dtype=str)
+            dt_parsed = pd.to_datetime(data_col, format="%d/%m/%Y", errors="coerce")
+            dt_fallback = pd.to_datetime(data_col, errors="coerce", dayfirst=True)
+            dt_final = pd.to_datetime(dt_parsed.fillna(dt_fallback).fillna(pd.Timestamp.now().normalize()), errors="coerce")
+
+            df_c["dt_parsed"] = dt_final
             df_c["mes_ano"] = df_c["dt_parsed"].dt.strftime("%m/%Y")
             df_c["ano_mes_sort"] = df_c["dt_parsed"].dt.strftime("%Y-%m")
             df_c["conferencia"] = pd.to_numeric(df_c.get("conferencia", None), errors="coerce")
             df_c["divergencia"] = pd.to_numeric(df_c.get("divergencia", None), errors="coerce")
             df_c = df_c[df_c["conferencia"].notna()].copy()
 
-        # Parâmetros de cálculo
         col_p1, col_p2, col_p3, col_p4 = st.columns([1.4, 1.0, 1.0, 1.2])
         with col_p1:
             if not df_c.empty:
@@ -1829,10 +1830,8 @@ elif menu == "Gestão de Compras":
         with col_p4:
             fator_z = st.selectbox("Nível de Serviço (Fator Z):", [1.28, 1.65, 1.96, 2.33], index=1, help="1.28=90% | 1.65=95% | 1.96=97.5% | 2.33=99%")
 
-        # Filtragem do mês selecionado e cálculo de consumo / variação diária
         if not df_c.empty:
             df_c_mes = df_c[df_c["mes_ano"] == mes_compra].copy()
-            # Agrupa consumo diário para calcular desvio padrão da demanda
             df_diario = df_c_mes.groupby(["produto", "dt_parsed"], as_index=False)["conferencia"].sum()
             df_std = df_diario.groupby("produto")["conferencia"].std().fillna(0.0).reset_index()
             df_std.columns = ["produto", "desvio_diario"]
@@ -1847,7 +1846,6 @@ elif menu == "Gestão de Compras":
         else:
             df_consumo = pd.DataFrame(columns=["produto", "consumo_mes", "ocorrencias_conf", "rupturas_div", "desvio_diario"])
 
-        # Cruzamento Estoque x Conferência
         df_base = df_estoque.merge(df_consumo, on="produto", how="left")
         for col_z in ["consumo_mes", "ocorrencias_conf", "rupturas_div", "desvio_diario"]:
             df_base[col_z] = df_base[col_z].fillna(0.0)
@@ -1855,7 +1853,6 @@ elif menu == "Gestão de Compras":
         dias_base_mes = 30.0
         df_base["consumo_diario"] = df_base["consumo_mes"] / dias_base_mes
 
-        # Cálculos dos Indicadores
         df_base["estoque_seguranca"] = (fator_z * df_base["desvio_diario"] * math.sqrt(lead_time_dias)).apply(lambda x: math.ceil(x) if x > 0 else 0)
         df_base["ponto_pedido"] = ((df_base["consumo_diario"] * lead_time_dias) + df_base["estoque_seguranca"]).apply(lambda x: math.ceil(x) if x > 0 else 0)
 
@@ -1875,7 +1872,6 @@ elif menu == "Gestão de Compras":
             0.0
         )
 
-        # Sugestão de Compra = (Demanda no Ciclo + Ponto de Pedido) - Estoque Atual
         demanda_ciclo = df_base["consumo_diario"] * ciclo_compra_dias
         necessidade = (demanda_ciclo + df_base["ponto_pedido"]) - df_base["estoque_fisico"]
         df_base["sugestao_compra"] = necessidade.apply(lambda x: math.ceil(x) if x > 0 else 0)
@@ -1898,7 +1894,6 @@ elif menu == "Gestão de Compras":
 
         df_base["Status"] = df_base.apply(classificar_status_estoque, axis=1)
 
-        # KPIs Gerais de Compras
         qtd_criticos = len(df_base[df_base["Status"].str.contains("RUPTURA|CRÍTICO")])
         qtd_atencao = len(df_base[df_base["Status"].str.contains("ATENÇÃO")])
         itens_zerados = len(df_base[df_base["estoque_fisico"] <= 0])
@@ -1933,7 +1928,6 @@ elif menu == "Gestão de Compras":
         </div>
         """, unsafe_allow_html=True)
 
-        # Filtros da tabela de compras
         col_fc1, col_fc2 = st.columns([2, 2])
         with col_fc1:
             grupos_est = ["TODOS"] + sorted(df_base["grupo"].unique().tolist())
@@ -2004,7 +1998,6 @@ elif menu == "Contagem Cíclica":
 
     df_estoque = carregar_estoque_cached()
 
-    # ----------------- SUB-ABA 1: SUGESTÃO DIÁRIA -----------------
     with tab_cronograma:
         if df_estoque.empty:
             st.warning("⚠️ Nenhum produto encontrado na aba de Estoque (gid=593487989). Utilize a aba 'Importar Estoque Atualizado' ao lado.")
@@ -2060,15 +2053,19 @@ elif menu == "Contagem Cíclica":
                     use_container_width=True
                 )
 
-    # ----------------- SUB-ABA 2: FORMULÁRIO DE LANÇAMENTO -----------------
     with tab_lancar:
         st.markdown("##### 📝 Registrar Contagem Cíclica")
         if df_estoque.empty:
             st.warning("⚠️ Lista de produtos em estoque indisponível. Importe a planilha de estoque primeiro.")
         else:
+            df_est_unico = (
+                df_estoque.drop_duplicates(subset=["produto"], keep="last")
+                .sort_values(by=["produto", "descricao"])
+                .reset_index(drop=True)
+            )
             lista_conferentes = carregar_lista_conferentes()
-            opcoes_produtos = (df_estoque["produto"] + " - " + df_estoque["descricao"]).tolist()
-            mapa_estoque = df_estoque.set_index("produto").to_dict(orient="index")
+            opcoes_produtos = (df_est_unico["produto"] + " - " + df_est_unico["descricao"]).tolist()
+            mapa_estoque = df_est_unico.set_index("produto").to_dict(orient="index")
 
             col_f1, col_f2, col_f3 = st.columns(3)
             with col_f1:
@@ -2135,7 +2132,6 @@ elif menu == "Contagem Cíclica":
         else:
             st.info("Nenhum lançamento encontrado na aba de Contagem Cíclica até o momento.")
 
-    # ----------------- SUB-ABA 3: IMPORTAR ESTOQUE EXCEL -----------------
     with tab_importar_est:
         st.markdown("##### 📤 Importar Planilha Excel de Estoque Atualizado")
         st.markdown(f'<div class="sub-title">Os dados serão enviados para a aba de Estoque (<strong>gid={GID_ESTOQUE}</strong>). O cabeçalho deve conter Produto/Código, Descrição, Grupo e Estoque/Quantidade.</div>', unsafe_allow_html=True)
