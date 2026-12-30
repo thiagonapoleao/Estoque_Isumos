@@ -7,6 +7,8 @@ import json
 import math
 import re
 import unicodedata
+import zipfile
+import xml.etree.ElementTree as ET
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -788,6 +790,79 @@ def injetar_atalho_teclado_tab():
     """, height=0, width=0)
 
 # --- 4. EXTRAÇÃO DO EXCEL (REMESSA & ESTOQUE) ---
+def _ler_xlsx_via_xml(raw_bytes: bytes) -> pd.DataFrame:
+    """Extrai células da primeira planilha de um .xlsx diretamente do ZIP/XML, ignorando estilos."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        shared_strings = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root_ss:
+                partes = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
+                shared_strings.append("".join(partes))
+
+        sheets = sorted(
+            [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+        )
+        if not sheets:
+            raise ValueError("Nenhuma worksheet encontrada no ZIP.")
+
+        root_ws = ET.fromstring(zf.read(sheets[0]))
+
+        def _col_to_idx(ref: str) -> int:
+            letras = "".join(ch for ch in ref if ch.isalpha()).upper()
+            idx = 0
+            for ch in letras:
+                idx = idx * 26 + (ord(ch) - ord("A") + 1)
+            return max(0, idx - 1)
+
+        linhas_dict = {}
+        max_col = 0
+
+        for row_elem in root_ws.iter():
+            if not row_elem.tag.endswith("}row"):
+                continue
+            r_attr = row_elem.attrib.get("r")
+            r_idx = int(r_attr) - 1 if r_attr and r_attr.isdigit() else len(linhas_dict)
+            linha_vals = {}
+
+            for c_elem in row_elem:
+                if not c_elem.tag.endswith("}c"):
+                    continue
+                ref = c_elem.attrib.get("r", "")
+                c_idx = _col_to_idx(ref) if ref else len(linha_vals)
+                t_attr = c_elem.attrib.get("t", "")
+
+                val_str = ""
+                if t_attr == "inlineStr":
+                    partes = [t.text or "" for t in c_elem.iter() if t.tag.endswith("}t")]
+                    val_str = "".join(partes)
+                else:
+                    v_elem = next((child for child in c_elem if child.tag.endswith("}v")), None)
+                    if v_elem is not None and v_elem.text is not None:
+                        raw_v = v_elem.text.strip()
+                        if t_attr == "s" and raw_v.isdigit():
+                            s_idx = int(raw_v)
+                            val_str = shared_strings[s_idx] if s_idx < len(shared_strings) else raw_v
+                        else:
+                            val_str = raw_v
+
+                linha_vals[c_idx] = val_str
+                if c_idx + 1 > max_col:
+                    max_col = c_idx + 1
+
+            if linha_vals:
+                linhas_dict[r_idx] = linha_vals
+
+        if not linhas_dict or max_col == 0:
+            return pd.DataFrame()
+
+        grade = []
+        for r_idx in sorted(linhas_dict.keys()):
+            row_map = linhas_dict[r_idx]
+            grade.append([row_map.get(c, "") for c in range(max_col)])
+
+        return pd.DataFrame(grade, dtype=str)
+
 def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
     nome = (getattr(uploaded_file, "name", "") or "").lower()
     uploaded_file.seek(0)
@@ -821,6 +896,14 @@ def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
     except Exception:
         pass
 
+    # Fallback XML direto do ZIP (ignora styles.xml corrompido de ERPs)
+    try:
+        df_xml = _ler_xlsx_via_xml(raw_bytes)
+        if not df_xml.empty:
+            return df_xml
+    except Exception:
+        pass
+
     for enc in ("utf-8-sig", "latin1"):
         try:
             txt = raw_bytes.decode(enc)
@@ -832,11 +915,13 @@ def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
         except Exception:
             continue
 
-    raise TypeError("Não foi possível ler o arquivo Excel (estilos/formato incompatíveis com openpyxl).")
+    return pd.DataFrame()
 
 def extrair_excel(uploaded_file):
     itens = []
     df_raw = _ler_excel_resiliente(uploaded_file)
+    if df_raw.empty:
+        return itens
     
     linha_cabecalho = None
     idx_col_prod = None
@@ -939,6 +1024,8 @@ def extrair_excel_estoque(uploaded_file):
     total_lidos = 0
     total_ignorados = 0
     df_raw = _ler_excel_resiliente(uploaded_file)
+    if df_raw.empty:
+        return itens, 0, 0
 
     linha_cabecalho = None
     col_map = {
@@ -2560,7 +2647,7 @@ elif menu == "Contagem Cíclica":
             itens_est, total_lidos_est, total_ign_est = extrair_excel_estoque(arquivo_est)
             if not itens_est:
                 st.warning(
-                    f"Nenhum produto dos grupos permitidos (1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS) encontrado. "
+                    f"Nenhum produto dos grupos permitidos (1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS) encontrado ou arquivo inválido/ilegível. "
                     f"Total lidos: {total_lidos_est} | Ignorados: {total_ign_est}."
                 )
             else:
