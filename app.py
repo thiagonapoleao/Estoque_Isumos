@@ -530,6 +530,8 @@ def carregar_estoque_cached():
     Coluna B (idx 1): Descrição
     Coluna C (idx 2): Grupo
     Coluna E (idx 4): Estoque Físico
+    Coluna F (idx 5): Saída em Processo
+    Coluna H (idx 7): Estoque Real
     """
     df_raw = pd.DataFrame()
 
@@ -553,11 +555,15 @@ def carregar_estoque_cached():
         return pd.DataFrame()
 
     if df_raw.shape[1] >= 5:
+        saida_proc = df_raw.iloc[:, 5] if df_raw.shape[1] > 5 else 0.0
+        estoque_real = df_raw.iloc[:, 7] if df_raw.shape[1] > 7 else 0.0
         df_est = pd.DataFrame({
             "produto": df_raw.iloc[:, 0],
             "descricao": df_raw.iloc[:, 1],
             "grupo": df_raw.iloc[:, 2],
             "estoque_fisico": df_raw.iloc[:, 4],
+            "saida_em_processo": saida_proc,
+            "estoque_real": estoque_real,
         })
     else:
         cols_lower = {str(c).strip().lower(): c for c in df_raw.columns}
@@ -565,11 +571,15 @@ def carregar_estoque_cached():
         col_desc = next((v for k, v in cols_lower.items() if any(t in k for t in ["descri", "nome"])), df_raw.columns[1] if df_raw.shape[1] > 1 else None)
         col_grupo = next((v for k, v in cols_lower.items() if any(t in k for t in ["grupo", "categoria"])), df_raw.columns[2] if df_raw.shape[1] > 2 else None)
         col_est = next((v for k, v in cols_lower.items() if any(t in k for t in ["estoque", "saldo", "fisico", "físico", "qtd", "quant"])), df_raw.columns[-1])
+        col_saida = next((v for k, v in cols_lower.items() if "processo" in k or "saída" in k or "saida" in k), None)
+        col_real = next((v for k, v in cols_lower.items() if "real" in k), None)
         df_est = pd.DataFrame({
             "produto": df_raw[col_prod],
             "descricao": df_raw[col_desc] if col_desc else "",
             "grupo": df_raw[col_grupo] if col_grupo else "GERAL",
             "estoque_fisico": df_raw[col_est],
+            "saida_em_processo": df_raw[col_saida] if col_saida else 0.0,
+            "estoque_real": df_raw[col_real] if col_real else 0.0,
         })
 
     df_est["produto"] = df_est["produto"].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
@@ -577,6 +587,8 @@ def carregar_estoque_cached():
     df_est["grupo"] = df_est["grupo"].fillna("GERAL").astype(str).str.strip()
     df_est.loc[df_est["grupo"] == "", "grupo"] = "GERAL"
     df_est["estoque_fisico"] = _normalizar_numero_br(df_est["estoque_fisico"])
+    df_est["saida_em_processo"] = _normalizar_numero_br(df_est["saida_em_processo"])
+    df_est["estoque_real"] = _normalizar_numero_br(df_est["estoque_real"])
 
     df_est = df_est[
         ~df_est["produto"].str.lower().isin(["", "nan", "none", "total", "subtotal", "produto", "codigo", "código"])
@@ -591,6 +603,8 @@ def carregar_estoque_cached():
             descricao=("descricao", lambda s: next((x for x in reversed(s.tolist()) if str(x).strip()), "")),
             grupo=("grupo", lambda s: next((x for x in reversed(s.tolist()) if str(x).strip()), "GERAL")),
             estoque_fisico=("estoque_fisico", "sum"),
+            saida_em_processo=("saida_em_processo", "sum"),
+            estoque_real=("estoque_real", "sum"),
         )
     )
     return df_est.reset_index(drop=True)
@@ -2156,7 +2170,7 @@ elif menu == "Contagem Cíclica":
                 df_ciclo_show = df_cronograma if dia_filtro_ciclo == "TODOS OS DIAS (CICLO COMPLETO)" else df_cronograma[df_cronograma["Data Prevista"] == dia_filtro_ciclo]
 
                 st.dataframe(
-                    df_ciclo_show[["Data Prevista", "Dia da Semana", "Status Contagem", "produto", "descricao", "grupo", "estoque_fisico"]],
+                    df_ciclo_show[["Data Prevista", "Dia da Semana", "Status Contagem", "produto", "descricao", "grupo", "estoque_fisico", "saida_em_processo", "estoque_real"]],
                     column_config={
                         "Data Prevista": "Data",
                         "Dia da Semana": "Dia",
@@ -2164,7 +2178,9 @@ elif menu == "Contagem Cíclica":
                         "produto": "Produto",
                         "descricao": "Descrição",
                         "grupo": "Grupo",
-                        "estoque_fisico": st.column_config.NumberColumn("Estoque Físico", format="%.2f")
+                        "estoque_fisico": st.column_config.NumberColumn("Estoque Físico", format="%.2f"),
+                        "saida_em_processo": st.column_config.NumberColumn("Saída em Processo", format="%.2f"),
+                        "estoque_real": st.column_config.NumberColumn("Estoque Real", format="%.2f"),
                     },
                     hide_index=True,
                     use_container_width=True
@@ -2302,6 +2318,8 @@ elif menu == "Contagem Cíclica":
                     "descricao": str(r_est["descricao"]).strip(),
                     "grupo": str(r_est["grupo"]).strip(),
                     "estoque_fisico": float(_normalizar_numero_br(pd.Series([r_est["estoque_fisico"]])).iloc[0]),
+                    "saida_em_processo": float(_normalizar_numero_br(pd.Series([r_est["saida_em_processo"]])).iloc[0]),
+                    "estoque_real": float(_normalizar_numero_br(pd.Series([r_est["estoque_real"]])).iloc[0]),
                 }
 
             col_f1, col_f2, col_f3 = st.columns(3)
@@ -2316,10 +2334,18 @@ elif menu == "Contagem Cíclica":
                 cod_prod_sel = st.selectbox("Produto *", [""] + codigos_produtos, key="cc_prod_sel")
 
             chave_sel = _chave_produto(cod_prod_sel)
-            info_prod = mapa_estoque.get(chave_sel, {"descricao": "", "grupo": "", "estoque_fisico": 0.0})
+            info_prod = mapa_estoque.get(chave_sel, {
+                "descricao": "",
+                "grupo": "",
+                "estoque_fisico": 0.0,
+                "saida_em_processo": 0.0,
+                "estoque_real": 0.0
+            })
             estoque_fisico_val = float(info_prod["estoque_fisico"])
+            saida_proc_val = float(info_prod["saida_em_processo"])
+            estoque_real_val = float(info_prod["estoque_real"])
 
-            col_v1, col_v2, col_v3 = st.columns([2.2, 1.2, 1.0])
+            col_v1, col_v2, col_v3, col_v4, col_v5 = st.columns([2.0, 1.0, 0.9, 1.0, 0.9])
             with col_v1:
                 st.markdown('<div class="field-label-outside">Descrição</div>', unsafe_allow_html=True)
                 st.markdown(
@@ -2336,6 +2362,18 @@ elif menu == "Contagem Cíclica":
                 st.markdown('<div class="field-label-outside">Estoque Físico</div>', unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="metric-card-compact"><strong>{estoque_fisico_val:,.2f}</strong></div>',
+                    unsafe_allow_html=True,
+                )
+            with col_v4:
+                st.markdown('<div class="field-label-outside">Saída em Processo</div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="metric-card-compact"><strong>{saida_proc_val:,.2f}</strong></div>',
+                    unsafe_allow_html=True,
+                )
+            with col_v5:
+                st.markdown('<div class="field-label-outside">Estoque Real</div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="metric-card-compact"><strong>{estoque_real_val:,.2f}</strong></div>',
                     unsafe_allow_html=True,
                 )
 
@@ -2366,6 +2404,8 @@ elif menu == "Contagem Cíclica":
                         "descricao": info_prod["descricao"],
                         "grupo": info_prod["grupo"],
                         "estoque_fisico": estoque_fisico_val,
+                        "saida_em_processo": saida_proc_val,
+                        "estoque_real": estoque_real_val,
                         "contagem": float(cc_contagem),
                         "diferenca": cc_diferenca,
                         "feito_acerto": cc_acerto
