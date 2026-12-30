@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+import io
 import json
 import math
 import re
@@ -787,9 +788,55 @@ def injetar_atalho_teclado_tab():
     """, height=0, width=0)
 
 # --- 4. EXTRAÇÃO DO EXCEL (REMESSA & ESTOQUE) ---
+def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
+    nome = (getattr(uploaded_file, "name", "") or "").lower()
+    uploaded_file.seek(0)
+    raw_bytes = uploaded_file.read()
+    uploaded_file.seek(0)
+
+    engine_pref = "xlrd" if nome.endswith(".xls") and not nome.endswith(".xlsx") else "openpyxl"
+    try:
+        return pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str, engine=engine_pref)
+    except TypeError:
+        pass
+    except Exception:
+        if engine_pref == "openpyxl":
+            try:
+                return pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str, engine="xlrd")
+            except Exception:
+                pass
+
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        ws = wb.active
+        linhas = []
+        for row in ws.iter_rows(values_only=True):
+            linhas.append(["" if v is None else str(v) for v in row])
+        wb.close()
+        if linhas:
+            max_cols = max(len(r) for r in linhas)
+            linhas_norm = [r + [""] * (max_cols - len(r)) for r in linhas]
+            return pd.DataFrame(linhas_norm, dtype=str)
+    except Exception:
+        pass
+
+    for enc in ("utf-8-sig", "latin1"):
+        try:
+            txt = raw_bytes.decode(enc)
+            if "<table" in txt.lower():
+                tabelas = pd.read_html(io.StringIO(txt))
+                if tabelas:
+                    return tabelas[0].astype(str)
+            return pd.read_csv(io.StringIO(txt), header=None, dtype=str, sep=None, engine="python")
+        except Exception:
+            continue
+
+    raise TypeError("Não foi possível ler o arquivo Excel (estilos/formato incompatíveis com openpyxl).")
+
 def extrair_excel(uploaded_file):
     itens = []
-    df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+    df_raw = _ler_excel_resiliente(uploaded_file)
     
     linha_cabecalho = None
     idx_col_prod = None
@@ -891,7 +938,7 @@ def extrair_excel_estoque(uploaded_file):
     itens = []
     total_lidos = 0
     total_ignorados = 0
-    df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+    df_raw = _ler_excel_resiliente(uploaded_file)
 
     linha_cabecalho = None
     col_map = {
