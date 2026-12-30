@@ -2,9 +2,13 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+import io
 import json
 import math
 import re
+import unicodedata
+import zipfile
+import xml.etree.ElementTree as ET
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
@@ -417,6 +421,12 @@ GID_ESTOQUE = "593487989"
 GID_CONTAGEM_CICLICA = "326034891"
 ABA_CONTAGEM_CICLICA = "Contagem Ciclica"
 
+GRUPOS_ESTOQUE_PERMITIDOS = {
+    "1 INSUMOS",
+    "3 SNACKS",
+    "6 DESCARTAVEIS",
+}
+
 URL_CONFERENCIA_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_CONFERENCIA}"
 URL_ESTOQUE_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_ESTOQUE}"
 URL_CONTAGEM_CICLICA_CSV = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={GID_CONTAGEM_CICLICA}"
@@ -433,6 +443,13 @@ def get_session():
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+def _normalizar_texto_grupo(val) -> str:
+    s = "" if val is None else str(val).replace("\xa0", " ").strip()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"\s+", " ", s).upper().strip()
+    return s
 
 def _chave_produto(val) -> str:
     s = "" if val is None else str(val).replace("\xa0", "").strip()
@@ -773,9 +790,137 @@ def injetar_atalho_teclado_tab():
     """, height=0, width=0)
 
 # --- 4. EXTRAÇÃO DO EXCEL (REMESSA & ESTOQUE) ---
+def _ler_xlsx_via_xml(raw_bytes: bytes) -> pd.DataFrame:
+    """Extrai células da primeira planilha de um .xlsx diretamente do ZIP/XML, ignorando estilos."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        shared_strings = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root_ss:
+                partes = [t.text or "" for t in si.iter() if t.tag.endswith("}t")]
+                shared_strings.append("".join(partes))
+
+        sheets = sorted(
+            [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+        )
+        if not sheets:
+            raise ValueError("Nenhuma worksheet encontrada no ZIP.")
+
+        root_ws = ET.fromstring(zf.read(sheets[0]))
+
+        def _col_to_idx(ref: str) -> int:
+            letras = "".join(ch for ch in ref if ch.isalpha()).upper()
+            idx = 0
+            for ch in letras:
+                idx = idx * 26 + (ord(ch) - ord("A") + 1)
+            return max(0, idx - 1)
+
+        linhas_dict = {}
+        max_col = 0
+
+        for row_elem in root_ws.iter():
+            if not row_elem.tag.endswith("}row"):
+                continue
+            r_attr = row_elem.attrib.get("r")
+            r_idx = int(r_attr) - 1 if r_attr and r_attr.isdigit() else len(linhas_dict)
+            linha_vals = {}
+
+            for c_elem in row_elem:
+                if not c_elem.tag.endswith("}c"):
+                    continue
+                ref = c_elem.attrib.get("r", "")
+                c_idx = _col_to_idx(ref) if ref else len(linha_vals)
+                t_attr = c_elem.attrib.get("t", "")
+
+                val_str = ""
+                if t_attr == "inlineStr":
+                    partes = [t.text or "" for t in c_elem.iter() if t.tag.endswith("}t")]
+                    val_str = "".join(partes)
+                else:
+                    v_elem = next((child for child in c_elem if child.tag.endswith("}v")), None)
+                    if v_elem is not None and v_elem.text is not None:
+                        raw_v = v_elem.text.strip()
+                        if t_attr == "s" and raw_v.isdigit():
+                            s_idx = int(raw_v)
+                            val_str = shared_strings[s_idx] if s_idx < len(shared_strings) else raw_v
+                        else:
+                            val_str = raw_v
+
+                linha_vals[c_idx] = val_str
+                if c_idx + 1 > max_col:
+                    max_col = c_idx + 1
+
+            if linha_vals:
+                linhas_dict[r_idx] = linha_vals
+
+        if not linhas_dict or max_col == 0:
+            return pd.DataFrame()
+
+        grade = []
+        for r_idx in sorted(linhas_dict.keys()):
+            row_map = linhas_dict[r_idx]
+            grade.append([row_map.get(c, "") for c in range(max_col)])
+
+        return pd.DataFrame(grade, dtype=str)
+
+def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
+    nome = (getattr(uploaded_file, "name", "") or "").lower()
+    uploaded_file.seek(0)
+    raw_bytes = uploaded_file.read()
+    uploaded_file.seek(0)
+
+    engine_pref = "xlrd" if nome.endswith(".xls") and not nome.endswith(".xlsx") else "openpyxl"
+    try:
+        return pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str, engine=engine_pref)
+    except TypeError:
+        pass
+    except Exception:
+        if engine_pref == "openpyxl":
+            try:
+                return pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str, engine="xlrd")
+            except Exception:
+                pass
+
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        ws = wb.active
+        linhas = []
+        for row in ws.iter_rows(values_only=True):
+            linhas.append(["" if v is None else str(v) for v in row])
+        wb.close()
+        if linhas:
+            max_cols = max(len(r) for r in linhas)
+            linhas_norm = [r + [""] * (max_cols - len(r)) for r in linhas]
+            return pd.DataFrame(linhas_norm, dtype=str)
+    except Exception:
+        pass
+
+    try:
+        df_xml = _ler_xlsx_via_xml(raw_bytes)
+        if not df_xml.empty:
+            return df_xml
+    except Exception:
+        pass
+
+    for enc in ("utf-8-sig", "latin1"):
+        try:
+            txt = raw_bytes.decode(enc)
+            if "<table" in txt.lower():
+                tabelas = pd.read_html(io.StringIO(txt))
+                if tabelas:
+                    return tabelas[0].astype(str)
+            return pd.read_csv(io.StringIO(txt), header=None, dtype=str, sep=None, engine="python")
+        except Exception:
+            continue
+
+    return pd.DataFrame()
+
 def extrair_excel(uploaded_file):
     itens = []
-    df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+    df_raw = _ler_excel_resiliente(uploaded_file)
+    if df_raw.empty:
+        return itens
     
     linha_cabecalho = None
     idx_col_prod = None
@@ -849,74 +994,138 @@ def extrair_excel(uploaded_file):
 
     return itens
 
+def _parse_num_excel(val) -> float:
+    if val is None or pd.isna(val):
+        return 0.0
+    s = str(val).replace("\xa0", "").strip()
+    s = re.sub(r"[^0-9,.\-]", "", s)
+    if s in ["", "-", ",", "."]:
+        return 0.0
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
 def extrair_excel_estoque(uploaded_file):
-    """Extrai planilha Excel de estoque atualizado (Produto, Descrição, Grupo, Estoque Físico)."""
+    """
+    Extrai planilha Excel de estoque atualizado com todos os campos solicitados:
+    Produto, Descrição, Grupo, Un, Estoque Físico, Saída em Processo,
+    Entrada em Processo, Estoque Real, Saída Reservada,
+    Saída Não Baixa Estoque, Em Inventário.
+    Filtra apenas os grupos: 1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS.
+    Retorna (itens_filtrados, total_lidos, total_ignorados).
+    """
     itens = []
-    df_raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+    total_lidos = 0
+    total_ignorados = 0
+    df_raw = _ler_excel_resiliente(uploaded_file)
+    if df_raw.empty:
+        return itens, 0, 0
 
     linha_cabecalho = None
-    idx_prod, idx_desc, idx_grupo, idx_est = None, None, None, None
+    col_map = {
+        "Produto": None,
+        "Descricao": None,
+        "Grupo": None,
+        "Un": None,
+        "Estoque_Fisico": None,
+        "Saida_em_Processo": None,
+        "Entrada_em_Processo": None,
+        "Estoque_Real": None,
+        "Saida_Reservada": None,
+        "Saida_Nao_Baixa_Estoque": None,
+        "Em_Inventario": None,
+    }
 
     for r_idx in range(min(50, len(df_raw))):
         linha = df_raw.iloc[r_idx]
-        texto_linha = " ".join([str(val).strip().lower() for val in linha.dropna()])
-        if any(t in texto_linha for t in ["produto", "código", "codigo", "sku"]):
+        texto_linha = " ".join([_normalizar_texto_grupo(val) for val in linha if str(val).strip()])
+        if any(t in texto_linha for t in ["PRODUTO", "CODIGO", "SKU"]):
             linha_cabecalho = r_idx
             for c_idx, val in enumerate(linha):
                 if pd.isna(val):
                     continue
-                v = str(val).strip().lower()
-                if any(k in v for k in ["produto", "código", "codigo", "sku"]) and idx_prod is None:
-                    idx_prod = c_idx
-                elif any(k in v for k in ["descri", "nome", "especifica"]) and idx_desc is None:
-                    idx_desc = c_idx
-                elif any(k in v for k in ["grupo", "categoria", "familia", "família"]) and idx_grupo is None:
-                    idx_grupo = c_idx
-                elif any(k in v for k in ["estoque", "saldo", "fisico", "físico", "quant", "qtd"]) and idx_est is None:
-                    idx_est = c_idx
+                v = _normalizar_texto_grupo(val)
+                if not v:
+                    continue
+                if col_map["Produto"] is None and any(k in v for k in ["PRODUTO", "CODIGO", "SKU"]):
+                    col_map["Produto"] = c_idx
+                elif col_map["Descricao"] is None and any(k in v for k in ["DESCRICAO", "NOME", "ESPECIFICA"]):
+                    col_map["Descricao"] = c_idx
+                elif col_map["Grupo"] is None and any(k in v for k in ["GRUPO", "CATEGORIA", "FAMILIA"]):
+                    col_map["Grupo"] = c_idx
+                elif col_map["Un"] is None and v in ["UN", "UND", "UNID", "UNIDADE"]:
+                    col_map["Un"] = c_idx
+                elif col_map["Saida_em_Processo"] is None and "SAIDA" in v and "PROCESSO" in v:
+                    col_map["Saida_em_Processo"] = c_idx
+                elif col_map["Entrada_em_Processo"] is None and "ENTRADA" in v and "PROCESSO" in v:
+                    col_map["Entrada_em_Processo"] = c_idx
+                elif col_map["Estoque_Real"] is None and "ESTOQUE" in v and "REAL" in v:
+                    col_map["Estoque_Real"] = c_idx
+                elif col_map["Saida_Reservada"] is None and "SAIDA" in v and "RESERV" in v:
+                    col_map["Saida_Reservada"] = c_idx
+                elif col_map["Saida_Nao_Baixa_Estoque"] is None and "NAO BAIXA" in v:
+                    col_map["Saida_Nao_Baixa_Estoque"] = c_idx
+                elif col_map["Em_Inventario"] is None and "INVENTARIO" in v:
+                    col_map["Em_Inventario"] = c_idx
+                elif col_map["Estoque_Fisico"] is None and any(k in v for k in ["ESTOQUE FISICO", "ESTOQUE", "SALDO", "QUANT", "QTD"]):
+                    col_map["Estoque_Fisico"] = c_idx
             break
 
     if linha_cabecalho is None:
-        return itens
+        return itens, 0, 0
 
-    if idx_prod is None:
-        idx_prod = 0
-    if idx_desc is None and len(df_raw.columns) > 1:
-        idx_desc = 1
+    if col_map["Produto"] is None:
+        col_map["Produto"] = 0
+    if col_map["Descricao"] is None and len(df_raw.columns) > 1:
+        col_map["Descricao"] = 1
+    if col_map["Grupo"] is None and len(df_raw.columns) > 2:
+        col_map["Grupo"] = 2
+
+    def _get_cell(linha, idx):
+        if idx is None or idx >= len(linha) or pd.isna(linha.iloc[idx]):
+            return ""
+        return str(linha.iloc[idx]).strip()
 
     for r_idx in range(linha_cabecalho + 1, len(df_raw)):
         linha = df_raw.iloc[r_idx]
         if linha.dropna().empty:
             continue
 
-        cod = str(linha.iloc[idx_prod]).strip().replace(".0", "") if idx_prod < len(linha) and pd.notna(linha.iloc[idx_prod]) else ""
-        if not cod or cod.lower() in ["none", "nan", "total", "subtotal", "produto", "código", "codigo", ""]:
+        cod = _get_cell(linha, col_map["Produto"]).replace(".0", "")
+        if not cod or cod.lower() in ["none", "nan", "total", "subtotal", "produto", "codigo", "código", ""]:
             continue
 
-        desc = str(linha.iloc[idx_desc]).strip() if idx_desc is not None and idx_desc < len(linha) and pd.notna(linha.iloc[idx_desc]) else ""
-        grupo = str(linha.iloc[idx_grupo]).strip() if idx_grupo is not None and idx_grupo < len(linha) and pd.notna(linha.iloc[idx_grupo]) else "GERAL"
+        total_lidos += 1
+        grupo_raw = _get_cell(linha, col_map["Grupo"]) or "GERAL"
+        grupo_norm = _normalizar_texto_grupo(grupo_raw)
 
-        qtd_est = 0.0
-        if idx_est is not None and idx_est < len(linha) and pd.notna(linha.iloc[idx_est]):
-            s = str(linha.iloc[idx_est]).replace("\xa0", "").strip()
-            s = re.sub(r"[^0-9,.\-]", "", s)
-            if "," in s and "." in s:
-                s = s.replace(".", "").replace(",", ".")
-            elif "," in s:
-                s = s.replace(",", ".")
-            try:
-                qtd_est = float(s)
-            except ValueError:
-                qtd_est = 0.0
+        if grupo_norm not in GRUPOS_ESTOQUE_PERMITIDOS:
+            total_ignorados += 1
+            continue
+
+        desc = _get_cell(linha, col_map["Descricao"])
+        un = _get_cell(linha, col_map["Un"]) or "UN"
 
         itens.append({
             "Produto": cod,
-            "Descricao": desc if desc.lower() not in ["none", "nan"] else "",
-            "Grupo": grupo if grupo.lower() not in ["none", "nan", ""] else "GERAL",
-            "Estoque_Fisico": qtd_est
+            "Descricao": "" if desc.lower() in ["none", "nan"] else desc,
+            "Grupo": grupo_raw.upper(),
+            "Un": "" if un.lower() in ["none", "nan"] else un.upper(),
+            "Estoque_Fisico": _parse_num_excel(_get_cell(linha, col_map["Estoque_Fisico"])),
+            "Saida_em_Processo": _parse_num_excel(_get_cell(linha, col_map["Saida_em_Processo"])),
+            "Entrada_em_Processo": _parse_num_excel(_get_cell(linha, col_map["Entrada_em_Processo"])),
+            "Estoque_Real": _parse_num_excel(_get_cell(linha, col_map["Estoque_Real"])),
+            "Saida_Reservada": _parse_num_excel(_get_cell(linha, col_map["Saida_Reservada"])),
+            "Saida_Nao_Baixa_Estoque": _parse_num_excel(_get_cell(linha, col_map["Saida_Nao_Baixa_Estoque"])),
+            "Em_Inventario": _parse_num_excel(_get_cell(linha, col_map["Em_Inventario"])),
         })
 
-    return itens
+    return itens, total_lidos, total_ignorados
 
 def gerar_cronograma_ciclico_3_meses(df_estoque: pd.DataFrame, data_inicio: datetime, codigos_contados: set = None) -> pd.DataFrame:
     """
@@ -2426,29 +2635,75 @@ elif menu == "Contagem Cíclica":
 
     with tab_importar_est:
         st.markdown("##### 📤 Importar Planilha Excel de Estoque Atualizado")
-        st.markdown(f'<div class="sub-title">Os dados serão enviados para a aba de Estoque (<strong>gid={GID_ESTOQUE}</strong>). O cabeçalho deve conter Produto/Código, Descrição, Grupo e Estoque/Quantidade.</div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="sub-title">Os dados serão enviados para a aba de Estoque (<strong>gid={GID_ESTOQUE}</strong>). '
+            f'Filtro ativo: apenas grupos <strong>1 INSUMOS</strong>, <strong>3 SNACKS</strong> e <strong>6 DESCARTAVEIS</strong>.</div>',
+            unsafe_allow_html=True,
+        )
 
-        arquivo_est = st.file_uploader("Selecione o arquivo Excel de Estoque Atualizado", type=["xlsx", "xls"], key="uploader_estoque")
-        if arquivo_est is not None:
-            itens_est = extrair_excel_estoque(arquivo_est)
-            if not itens_est:
-                st.warning("Nenhum produto válido encontrado. Verifique se o Excel possui colunas como 'Produto', 'Descrição', 'Grupo' e 'Estoque'.")
-            else:
-                st.info(f"🔎 **{len(itens_est)} produto(s)** identificados no arquivo. Confira a prévia abaixo:")
-                df_prev_est = pd.DataFrame(itens_est)
-                st.dataframe(df_prev_est.head(50), hide_index=True, use_container_width=True)
+        if "uploader_estoque_key" not in st.session_state:
+            st.session_state.uploader_estoque_key = 0
+        if "importacao_estoque_sucesso" not in st.session_state:
+            st.session_state.importacao_estoque_sucesso = False
+        if "importacao_estoque_msg" not in st.session_state:
+            st.session_state.importacao_estoque_msg = ""
 
-                if st.button("🚀 Atualizar Aba de Estoque", type="primary", key="btn_atualizar_est"):
-                    linhas_est = [
-                        [i["Produto"], i["Descricao"], i["Grupo"], float(i["Estoque_Fisico"])]
-                        for i in itens_est
-                    ]
-                    with st.spinner("Enviando estoque atualizado para a planilha..."):
-                        res_est = enviar_importacao_estoque(linhas_est)
-                        if res_est.get("status") == "success":
-                            st.success(f"✅ Estoque atualizado com sucesso! **{len(linhas_est)}** itens enviados para a aba `gid={GID_ESTOQUE}`.")
-                        else:
-                            st.error(f"Erro ao atualizar estoque: {res_est.get('message', 'Verifique se a ação importar_estoque está implementada no Apps Script.')}")
+        if st.session_state.importacao_estoque_sucesso:
+            st.success(st.session_state.importacao_estoque_msg)
+            if st.button("OK", type="primary", key="btn_ok_limpar_estoque"):
+                st.session_state.importacao_estoque_sucesso = False
+                st.session_state.importacao_estoque_msg = ""
+                st.session_state.uploader_estoque_key += 1
+                st.rerun()
+        else:
+            arquivo_est = st.file_uploader(
+                "Selecione o arquivo Excel de Estoque Atualizado",
+                type=["xlsx", "xls"],
+                key=f"uploader_estoque_{st.session_state.uploader_estoque_key}",
+            )
+            if arquivo_est is not None:
+                itens_est, total_lidos_est, total_ign_est = extrair_excel_estoque(arquivo_est)
+                if not itens_est:
+                    st.warning(
+                        f"Nenhum produto dos grupos permitidos (1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS) encontrado ou arquivo inválido/ilegível. "
+                        f"Total lidos: {total_lidos_est} | Ignorados: {total_ign_est}."
+                    )
+                else:
+                    st.info(
+                        f"🔎 **{len(itens_est)} produto(s)** importáveis (de {total_lidos_est} lidos; "
+                        f"**{total_ign_est}** ignorados por grupo). Confira a prévia abaixo:"
+                    )
+                    df_prev_est = pd.DataFrame(itens_est)
+                    st.dataframe(df_prev_est.head(50), hide_index=True, use_container_width=True)
+
+                    if st.button("🚀 Atualizar Aba de Estoque", type="primary", key="btn_atualizar_est"):
+                        linhas_est = [
+                            [
+                                i["Produto"],
+                                i["Descricao"],
+                                i["Grupo"],
+                                i["Un"],
+                                float(i["Estoque_Fisico"]),
+                                float(i["Saida_em_Processo"]),
+                                float(i["Entrada_em_Processo"]),
+                                float(i["Estoque_Real"]),
+                                float(i["Saida_Reservada"]),
+                                float(i["Saida_Nao_Baixa_Estoque"]),
+                                float(i["Em_Inventario"]),
+                            ]
+                            for i in itens_est
+                        ]
+                        with st.spinner("Enviando estoque atualizado para a planilha..."):
+                            res_est = enviar_importacao_estoque(linhas_est)
+                            if res_est.get("status") == "success":
+                                st.session_state.importacao_estoque_msg = (
+                                    f"✅ Estoque importado com sucesso! **{len(linhas_est)}** itens enviados para a aba `gid={GID_ESTOQUE}` "
+                                    f"({total_ign_est} ignorados fora dos grupos permitidos)."
+                                )
+                                st.session_state.importacao_estoque_sucesso = True
+                                st.rerun()
+                            else:
+                                st.error(f"Erro ao atualizar estoque: {res_est.get('message', 'Verifique se a ação importar_estoque está implementada no Apps Script.')}")
 
 # ==============================================================================
 # OPÇÃO: CADASTRAR NOVO CONFERENTE (Aba Local-Estoque - Coluna D)
