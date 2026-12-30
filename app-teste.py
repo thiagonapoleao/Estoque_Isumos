@@ -541,15 +541,6 @@ def _normalizar_numero_br(serie: pd.Series) -> pd.Series:
 
 @st.cache_data(ttl=180, show_spinner=False)
 def carregar_estoque_cached():
-    """
-    Carrega a aba de Estoque (gid=593487989) respeitando as colunas fixas:
-    Coluna A (idx 0): Produto
-    Coluna B (idx 1): Descrição
-    Coluna C (idx 2): Grupo
-    Coluna E (idx 4): Estoque Físico
-    Coluna F (idx 5): Saída em Processo
-    Coluna H (idx 7): Estoque Real
-    """
     df_raw = pd.DataFrame()
 
     try:
@@ -628,10 +619,6 @@ def carregar_estoque_cached():
 
 @st.cache_data(ttl=120, show_spinner=False)
 def carregar_contagem_ciclica_cached():
-    """
-    Carrega histórico de Contagem Cíclica DIRETAMENTE da aba 'Contagem Ciclica' (gid=326034891).
-    Se a aba não tiver lançamentos, retorna DataFrame vazio.
-    """
     try:
         df_cc = pd.read_csv(URL_CONTAGEM_CICLICA_CSV, dtype=str, keep_default_na=False)
         if df_cc.empty:
@@ -643,7 +630,6 @@ def carregar_contagem_ciclica_cached():
         return pd.DataFrame()
 
 def extrair_codigos_contados_no_ciclo(df_hist_cc: pd.DataFrame, data_inicio: datetime) -> set:
-    """Retorna o conjunto de códigos de produto já lançados na aba 'Contagem Ciclica' no ciclo de 3 meses."""
     if df_hist_cc is None or df_hist_cc.empty:
         return set()
 
@@ -791,7 +777,6 @@ def injetar_atalho_teclado_tab():
 
 # --- 4. EXTRAÇÃO DO EXCEL (REMESSA & ESTOQUE) ---
 def _ler_xlsx_via_xml(raw_bytes: bytes) -> pd.DataFrame:
-    """Extrai células da primeira planilha de um .xlsx diretamente do ZIP/XML, ignorando estilos."""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         shared_strings = []
         if "xl/sharedStrings.xml" in zf.namelist():
@@ -1011,14 +996,6 @@ def _parse_num_excel(val) -> float:
         return 0.0
 
 def extrair_excel_estoque(uploaded_file):
-    """
-    Extrai planilha Excel de estoque atualizado com todos os campos solicitados:
-    Produto, Descrição, Grupo, Un, Estoque Físico, Saída em Processo,
-    Entrada em Processo, Estoque Real, Saída Reservada,
-    Saída Não Baixa Estoque, Em Inventário.
-    Filtra apenas os grupos: 1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS.
-    Retorna (itens_filtrados, total_lidos, total_ignorados).
-    """
     itens = []
     total_lidos = 0
     total_ignorados = 0
@@ -1128,11 +1105,6 @@ def extrair_excel_estoque(uploaded_file):
     return itens, total_lidos, total_ignorados
 
 def gerar_cronograma_ciclico_3_meses(df_estoque: pd.DataFrame, data_inicio: datetime, codigos_contados: set = None) -> pd.DataFrame:
-    """
-    Distribui o estoque para contagem em 3 meses (90 dias, segunda a sexta).
-    Produtos ainda NÃO lançados na aba 'Contagem Ciclica' retornam para os dias úteis
-    restantes do ciclo a partir de hoje, garantindo que nenhum item fique sem contagem.
-    """
     if df_estoque.empty:
         return pd.DataFrame()
 
@@ -1334,8 +1306,9 @@ if menu == "Dashboard de Resumo":
 
         col_g1, col_g2 = st.columns(2)
 
+        # ----------------- GRÁFICO 1: SOMA DE UNIDADES CONFERIDAS POR MÊS -----------------
         with col_g1:
-            st.markdown("##### 📅 Conferências Realizadas por Mês")
+            st.markdown("##### 📅 Unidades Conferidas por Mês")
             
             df_conferidos_base = df_filtrado[df_filtrado["conferencia"].notna()].copy()
             anos_disponiveis = sorted(df_conferidos_base["ano"].dropna().unique().tolist(), reverse=True)
@@ -1359,17 +1332,17 @@ if menu == "Dashboard de Resumo":
                 df_graf_mes_base = df_conferidos_base
 
             df_mes = (
-                df_graf_mes_base.groupby(["ano_mes_sort", "mes_ano"])
-                .size()
-                .reset_index(name="Qtd")
+                df_graf_mes_base.groupby(["ano_mes_sort", "mes_ano"], as_index=False)["conferencia"]
+                .sum()
+                .rename(columns={"conferencia": "Unidades"})
                 .sort_values("ano_mes_sort")
             )
 
             if not df_mes.empty:
-                max_val_mes = float(df_mes["Qtd"].max() * 1.18) if df_mes["Qtd"].max() > 0 else 10.0
+                max_val_mes = float(df_mes["Unidades"].max() * 1.18) if df_mes["Unidades"].max() > 0 else 10.0
                 barras_mes = alt.Chart(df_mes).mark_bar(color="#1d4ed8", cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
                     x=alt.X("mes_ano:N", title="Mês/Ano", sort=alt.SortField(field="ano_mes_sort", order="ascending"), axis=alt.Axis(labelAngle=0, labelColor="#64748b", titleColor="#475569")),
-                    y=alt.Y("Qtd:Q", title="Qtd. Itens", scale=alt.Scale(domain=[0, max_val_mes]), axis=alt.Axis(labelColor="#64748b", titleColor="#475569"))
+                    y=alt.Y("Unidades:Q", title="Unidades Conferidas", scale=alt.Scale(domain=[0, max_val_mes]), axis=alt.Axis(labelColor="#64748b", titleColor="#475569"))
                 )
                 textos_mes = barras_mes.mark_text(
                     align="center",
@@ -1379,15 +1352,16 @@ if menu == "Dashboard de Resumo":
                     fontWeight=600,
                     color="#0f172a"
                 ).encode(
-                    text="Qtd:Q"
+                    text=alt.Text("Unidades:Q", format=",.0f")
                 )
                 chart_mes = (barras_mes + textos_mes).properties(height=260)
                 st.altair_chart(chart_mes, use_container_width=True)
             else:
                 st.info("Sem dados suficientes para a evolução mensal no filtro selecionado.")
 
+        # ----------------- GRÁFICO 2: SOMA DE UNIDADES CONFERIDAS POR DIA -----------------
         with col_g2:
-            st.markdown("##### 📊 Volume de Conferência por Dia")
+            st.markdown("##### 📊 Unidades Conferidas por Dia")
             
             meses_anos_disponiveis = (
                 df_conferidos_base[["ano_mes_sort", "mes_ano"]]
@@ -1412,17 +1386,17 @@ if menu == "Dashboard de Resumo":
                 df_graf_dia_base = df_conferidos_base
 
             df_dia = (
-                df_graf_dia_base.groupby(["dt_parsed", "dia_str"])
-                .size()
-                .reset_index(name="Qtd")
+                df_graf_dia_base.groupby(["dt_parsed", "dia_str"], as_index=False)["conferencia"]
+                .sum()
+                .rename(columns={"conferencia": "Unidades"})
                 .sort_values("dt_parsed")
             )
 
             if not df_dia.empty:
-                max_val_dia = float(df_dia["Qtd"].max() * 1.18) if df_dia["Qtd"].max() > 0 else 10.0
+                max_val_dia = float(df_dia["Unidades"].max() * 1.18) if df_dia["Unidades"].max() > 0 else 10.0
                 barras_dia = alt.Chart(df_dia).mark_bar(color="#0f172a", cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
                     x=alt.X("dia_str:N", title=f"Data ({filtro_mes_ano_dia if 'filtro_mes_ano_dia' in locals() else 'Período'})", sort=alt.SortField(field="dt_parsed", order="ascending"), axis=alt.Axis(labelAngle=-45, labelColor="#64748b", titleColor="#475569")),
-                    y=alt.Y("Qtd:Q", title="Qtd. Itens", scale=alt.Scale(domain=[0, max_val_dia]), axis=alt.Axis(labelColor="#64748b", titleColor="#475569"))
+                    y=alt.Y("Unidades:Q", title="Unidades Conferidas", scale=alt.Scale(domain=[0, max_val_dia]), axis=alt.Axis(labelColor="#64748b", titleColor="#475569"))
                 )
                 textos_dia = barras_dia.mark_text(
                     align="center",
@@ -1432,7 +1406,7 @@ if menu == "Dashboard de Resumo":
                     fontWeight=600,
                     color="#0f172a"
                 ).encode(
-                    text="Qtd:Q"
+                    text=alt.Text("Unidades:Q", format=",.0f")
                 )
                 chart_dia = (barras_dia + textos_dia).properties(height=260)
                 st.altair_chart(chart_dia, use_container_width=True)
@@ -1442,30 +1416,51 @@ if menu == "Dashboard de Resumo":
         st.write("---")
         col_e1, col_e2 = st.columns(2)
 
+        # ----------------- DIAGNÓSTICO PÓS-SOMA DAS UNIDADES CONFERIDAS -----------------
         with col_e1:
-            st.markdown("##### ⚠️ Diagnóstico Geral de Divergências")
+            st.markdown("##### ⚠️ Diagnóstico Geral de Divergências (Pós-Soma)")
             
-            def classificar_erro(div):
-                if pd.isna(div):
+            df_soma_diag = (
+                df_filtrado.groupby(["remessa", "produto", "descricao"], as_index=False)
+                .agg(
+                    qtd_esperada=("quantidade", "sum"),
+                    qtd_conferida=("conferencia", "sum"),
+                    tem_conferencia=("conferencia", lambda s: s.notna().any()),
+                    div_soma=("divergencia", "sum"),
+                )
+            )
+
+            def classificar_erro_pos_soma(row):
+                if not row["tem_conferencia"]:
                     return "Pendente"
-                elif div == 0:
+                div_calc = row["qtd_conferida"] - row["qtd_esperada"]
+                if abs(div_calc) < 1e-9:
                     return "Sem Divergência"
-                elif div < 0:
+                elif div_calc < 0:
                     return "Falta Física"
                 else:
                     return "Sobra Física"
 
-            df_status = df_filtrado.copy()
-            df_status["Diagnóstico"] = df_status["divergencia"].apply(classificar_erro)
-            df_resumo_erros = df_status["Diagnóstico"].value_counts().reset_index()
-            df_resumo_erros.columns = ["Diagnóstico", "Qtd. Itens"]
-            df_resumo_erros["Percentual (%)"] = ((df_resumo_erros["Qtd. Itens"] / len(df_status)) * 100).round(1)
+            df_soma_diag["Diagnóstico"] = df_soma_diag.apply(classificar_erro_pos_soma, axis=1)
+            df_resumo_erros = (
+                df_soma_diag.groupby("Diagnóstico", as_index=False)
+                .agg(
+                    Qtd_Itens=("produto", "count"),
+                    Unidades_Conferidas=("qtd_conferida", "sum"),
+                )
+            )
+            total_un_diag = df_resumo_erros["Unidades_Conferidas"].sum()
+            if total_un_diag > 0:
+                df_resumo_erros["Percentual (%)"] = ((df_resumo_erros["Unidades_Conferidas"] / total_un_diag) * 100).round(1)
+            else:
+                df_resumo_erros["Percentual (%)"] = ((df_resumo_erros["Qtd_Itens"] / max(1, len(df_soma_diag))) * 100).round(1)
 
             st.dataframe(
                 df_resumo_erros,
                 column_config={
                     "Diagnóstico": "Diagnóstico",
-                    "Qtd. Itens": st.column_config.NumberColumn("Qtd. Itens", format="%d"),
+                    "Qtd_Itens": st.column_config.NumberColumn("Qtd. Itens", format="%d"),
+                    "Unidades_Conferidas": st.column_config.NumberColumn("Unidades Conferidas", format="%.2f"),
                     "Percentual (%)": st.column_config.NumberColumn("Percentual", format="%.1f%%")
                 },
                 hide_index=True,
