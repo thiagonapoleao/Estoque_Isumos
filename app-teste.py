@@ -896,7 +896,6 @@ def _ler_excel_resiliente(uploaded_file) -> pd.DataFrame:
     except Exception:
         pass
 
-    # Fallback XML direto do ZIP (ignora styles.xml corrompido de ERPs)
     try:
         df_xml = _ler_xlsx_via_xml(raw_bytes)
         if not df_xml.empty:
@@ -2642,48 +2641,69 @@ elif menu == "Contagem Cíclica":
             unsafe_allow_html=True,
         )
 
-        arquivo_est = st.file_uploader("Selecione o arquivo Excel de Estoque Atualizado", type=["xlsx", "xls"], key="uploader_estoque")
-        if arquivo_est is not None:
-            itens_est, total_lidos_est, total_ign_est = extrair_excel_estoque(arquivo_est)
-            if not itens_est:
-                st.warning(
-                    f"Nenhum produto dos grupos permitidos (1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS) encontrado ou arquivo inválido/ilegível. "
-                    f"Total lidos: {total_lidos_est} | Ignorados: {total_ign_est}."
-                )
-            else:
-                st.info(
-                    f"🔎 **{len(itens_est)} produto(s)** importáveis (de {total_lidos_est} lidos; "
-                    f"**{total_ign_est}** ignorados por grupo). Confira a prévia abaixo:"
-                )
-                df_prev_est = pd.DataFrame(itens_est)
-                st.dataframe(df_prev_est.head(50), hide_index=True, use_container_width=True)
+        if "uploader_estoque_key" not in st.session_state:
+            st.session_state.uploader_estoque_key = 0
+        if "importacao_estoque_sucesso" not in st.session_state:
+            st.session_state.importacao_estoque_sucesso = False
+        if "importacao_estoque_msg" not in st.session_state:
+            st.session_state.importacao_estoque_msg = ""
 
-                if st.button("🚀 Atualizar Aba de Estoque", type="primary", key="btn_atualizar_est"):
-                    linhas_est = [
-                        [
-                            i["Produto"],
-                            i["Descricao"],
-                            i["Grupo"],
-                            i["Un"],
-                            float(i["Estoque_Fisico"]),
-                            float(i["Saida_em_Processo"]),
-                            float(i["Entrada_em_Processo"]),
-                            float(i["Estoque_Real"]),
-                            float(i["Saida_Reservada"]),
-                            float(i["Saida_Nao_Baixa_Estoque"]),
-                            float(i["Em_Inventario"]),
+        if st.session_state.importacao_estoque_sucesso:
+            st.success(st.session_state.importacao_estoque_msg)
+            if st.button("OK", type="primary", key="btn_ok_limpar_estoque"):
+                st.session_state.importacao_estoque_sucesso = False
+                st.session_state.importacao_estoque_msg = ""
+                st.session_state.uploader_estoque_key += 1
+                st.rerun()
+        else:
+            arquivo_est = st.file_uploader(
+                "Selecione o arquivo Excel de Estoque Atualizado",
+                type=["xlsx", "xls"],
+                key=f"uploader_estoque_{st.session_state.uploader_estoque_key}",
+            )
+            if arquivo_est is not None:
+                itens_est, total_lidos_est, total_ign_est = extrair_excel_estoque(arquivo_est)
+                if not itens_est:
+                    st.warning(
+                        f"Nenhum produto dos grupos permitidos (1 INSUMOS, 3 SNACKS, 6 DESCARTAVEIS) encontrado ou arquivo inválido/ilegível. "
+                        f"Total lidos: {total_lidos_est} | Ignorados: {total_ign_est}."
+                    )
+                else:
+                    st.info(
+                        f"🔎 **{len(itens_est)} produto(s)** importáveis (de {total_lidos_est} lidos; "
+                        f"**{total_ign_est}** ignorados por grupo). Confira a prévia abaixo:"
+                    )
+                    df_prev_est = pd.DataFrame(itens_est)
+                    st.dataframe(df_prev_est.head(50), hide_index=True, use_container_width=True)
+
+                    if st.button("🚀 Atualizar Aba de Estoque", type="primary", key="btn_atualizar_est"):
+                        linhas_est = [
+                            [
+                                i["Produto"],
+                                i["Descricao"],
+                                i["Grupo"],
+                                i["Un"],
+                                float(i["Estoque_Fisico"]),
+                                float(i["Saida_em_Processo"]),
+                                float(i["Entrada_em_Processo"]),
+                                float(i["Estoque_Real"]),
+                                float(i["Saida_Reservada"]),
+                                float(i["Saida_Nao_Baixa_Estoque"]),
+                                float(i["Em_Inventario"]),
+                            ]
+                            for i in itens_est
                         ]
-                        for i in itens_est
-                    ]
-                    with st.spinner("Enviando estoque atualizado para a planilha..."):
-                        res_est = enviar_importacao_estoque(linhas_est)
-                        if res_est.get("status") == "success":
-                            st.success(
-                                f"✅ Estoque atualizado com sucesso! **{len(linhas_est)}** itens enviados para a aba `gid={GID_ESTOQUE}` "
-                                f"({total_ign_est} ignorados fora dos grupos permitidos)."
-                            )
-                        else:
-                            st.error(f"Erro ao atualizar estoque: {res_est.get('message', 'Verifique se a ação importar_estoque está implementada no Apps Script.')}")
+                        with st.spinner("Enviando estoque atualizado para a planilha..."):
+                            res_est = enviar_importacao_estoque(linhas_est)
+                            if res_est.get("status") == "success":
+                                st.session_state.importacao_estoque_msg = (
+                                    f"✅ Estoque importado com sucesso! **{len(linhas_est)}** itens enviados para a aba `gid={GID_ESTOQUE}` "
+                                    f"({total_ign_est} ignorados fora dos grupos permitidos)."
+                                )
+                                st.session_state.importacao_estoque_sucesso = True
+                                st.rerun()
+                            else:
+                                st.error(f"Erro ao atualizar estoque: {res_est.get('message', 'Verifique se a ação importar_estoque está implementada no Apps Script.')}")
 
 # ==============================================================================
 # OPÇÃO: CADASTRAR NOVO CONFERENTE (Aba Local-Estoque - Coluna D)
